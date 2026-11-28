@@ -75,6 +75,19 @@ last wake; `listen.socket` shows `open`, `connects`/`reconnects`, `stale_drops` 
 reconnects), `hello`, `ping_s`, `idle_limit_s`, `since_rx_s` (seconds since the app last sent
 anything), `messages` and `age_s`.
 
+### Holding the mic quiet (1.15)
+
+A page plays sound the mic shouldn't mistake for a wake word, such as the doorbell's audio in the
+cameras pop-up. It calls `BDHDisplay.listenHold(reason, seconds)` while that sound plays, and the
+listen socket gets silence instead of the mic until the hold ends. The display keeps the socket and
+the mic open, so listening resumes at once.
+
+- A hold lasts at most 60 s. The page renews it while the sound plays; one that goes away without
+  releasing it can't keep the display deaf.
+- `listenHold(reason, 0)` releases it.
+- Starting, releasing and lapsing are logged (`listen: held (...)`), not each renewal.
+- `/status` → `listen.hold` shows `reason`, `remaining_s` and `holds` (count).
+
 ### Voice assistant conversations (1.13)
 
 The voice app (0.2+) holds a spoken conversation with the assistant after a wake on the same

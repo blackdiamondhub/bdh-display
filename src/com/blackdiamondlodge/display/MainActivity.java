@@ -140,6 +140,10 @@ public class MainActivity extends Activity {
     private double listenLevel = Double.NaN;
     private String lastWake;
     private int wakes;
+    /** Set by the page (BDHDisplay.listenHold) while it plays sound the mic shouldn't hear. */
+    private final ListenHold listenHold = new ListenHold();
+    private String holdLogged;
+    private int holds;
     private View micDot, wakeFlash;
 
     // ---- Voice assistant (a conversation on the listen socket) ----
@@ -267,7 +271,7 @@ public class MainActivity extends Activity {
         }
         ListenTarget t = ListenTarget.of(listenOrigin, localIp(), versionName());
         if (t == null) { setListenState("bad origin " + listenOrigin); return; }
-        listen = new ListenSession(t, listenListener);
+        listen = new ListenSession(t, listenListener, listenHold);
         setListenState("connecting " + t);
         listen.start();
     }
@@ -603,7 +607,15 @@ public class MainActivity extends Activity {
                 .put("failures", listenFailures).put("wakes", wakes)
                 .put("socket", listenSocketJson(s))
                 .put("last_wake", lastWake == null ? JSONObject.NULL : lastWake)
+                .put("hold", holdJson())
                 .put("assistant", assistantJson());
+    }
+
+    private JSONObject holdJson() throws Exception {
+        long now = SystemClock.elapsedRealtime();
+        String why = listenHold.reason(now);
+        return new JSONObject().put("reason", why == null ? JSONObject.NULL : why)
+                .put("remaining_s", listenHold.remainingMs(now) / 1000).put("holds", holds);
     }
 
     /** The listen socket's health: is it up, how often it (re)connected, when the app last spoke. */
@@ -1123,7 +1135,40 @@ public class MainActivity extends Activity {
         public void talkStop() {
             stopTalk("page");
         }
+
+        /**
+         * Keeps the wake-word mic quiet for {@code seconds} (renew to extend, 0 to release), e.g. while
+         * a camera plays sound out of the speaker. The listen socket gets silence meanwhile.
+         */
+        @JavascriptInterface
+        public boolean listenHold(String reason, int seconds) {
+            boolean held = listenHold.set(reason, seconds, SystemClock.elapsedRealtime());
+            String why = held ? ListenHold.clean(reason) : null;
+            h.post(() -> logHold(why));
+            return held;
+        }
     }
+
+    /** Logs a hold starting or ending (not every renewal). UI thread. */
+    private void logHold(String why) {
+        if (why == null ? holdLogged == null : why.equals(holdLogged)) return;
+        if (why != null && holdLogged == null) holds++;
+        log(why == null ? "listen: hold released" : "listen: held (" + why + ")");
+        holdLogged = why;
+        if (why != null) {
+            h.removeCallbacks(holdExpiry);
+            h.postDelayed(holdExpiry, ListenHold.MAX_S * 1000L + 500);
+        }
+    }
+
+    /** Logs a hold that lapsed because the page stopped renewing it. */
+    private final Runnable holdExpiry = new Runnable() {
+        @Override public void run() {
+            long left = listenHold.remainingMs(SystemClock.elapsedRealtime());
+            if (left > 0) { h.postDelayed(this, left + 500); return; }
+            if (holdLogged != null) { log("listen: hold expired"); holdLogged = null; }
+        }
+    };
 
     private final Object talkLock = new Object();
     private TalkSession talk;
