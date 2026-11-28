@@ -44,10 +44,12 @@ final class ListenSession {
     private volatile Socket sock;
     private volatile AudioRecord rec;
     private final Object sendLock = new Object();
+    private final ListenHold hold;
 
-    ListenSession(ListenTarget target, Listener listener) {
+    ListenSession(ListenTarget target, Listener listener, ListenHold hold) {
         this.target = target;
         this.listener = listener;
+        this.hold = hold;
     }
 
     void start() {
@@ -251,6 +253,7 @@ final class ListenSession {
 
     private void pump() throws IOException {
         byte[] buf = new byte[TalkSession.FRAME_BYTES];
+        byte[] quiet = new byte[TalkSession.FRAME_BYTES];
         long lastLevel = 0;
         int deadFrames = 0;
         boolean live = false;
@@ -263,7 +266,8 @@ final class ListenSession {
                 if (k <= 0) throw new IOException("mic read " + k);
                 n += k;
             }
-            send(0x2, buf, n);
+            // Held by the page (e.g. camera sound playing): send silence so the speaker can't wake it.
+            send(0x2, hold != null && hold.active(SystemClock.elapsedRealtime()) ? quiet : buf, n);
             if (!live) {
                 if (!allZero(buf, n)) {
                     live = true;
