@@ -13,6 +13,8 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Streams the display's microphone, nonstop, to the voice app's listen
@@ -22,6 +24,10 @@ import java.security.SecureRandom;
  * {@link Listener#onMessage}; its binary frames (assistant reply audio,
  * 24 kHz s16le mono) to {@link Listener#onAudio}. Both are called on the
  * reader thread, in order.
+ *
+ * The mic is opened only after the app's {@code hello} (1.16): an app that
+ * refuses (listening off, or the voice assistant switched off) answers with
+ * a {@code config} message instead, and then not a single frame is captured.
  */
 final class ListenSession {
     interface Listener {
@@ -32,6 +38,8 @@ final class ListenSession {
     }
 
     private static final long LEVEL_MS = 1000;
+    /** How long to wait for the app's first message before giving up (mic still closed). */
+    private static final long HELLO_WAIT_MS = 15_000;
 
     final ListenTarget target;
     final long startedAt = SystemClock.elapsedRealtime();
@@ -45,6 +53,8 @@ final class ListenSession {
     private volatile AudioRecord rec;
     private final Object sendLock = new Object();
     private final ListenHold hold;
+    private final CountDownLatch greeted = new CountDownLatch(1);
+    private volatile boolean helloSeen;
 
     ListenSession(ListenTarget target, Listener listener, ListenHold hold) {
         this.target = target;
@@ -62,6 +72,7 @@ final class ListenSession {
     void stop() {
         if (stopped) return;
         stopped = true;
+        greeted.countDown();
         closeQuietly();
     }
 
@@ -88,6 +99,9 @@ final class ListenSession {
         String end = "closed", detail = "";
         try {
             connect();
+            if (!greeted.await(HELLO_WAIT_MS, TimeUnit.MILLISECONDS)) throw new IOException("no hello");
+            if (stopped) return;
+            if (!helloSeen) throw new IOException("refused before hello");
             openMic();
             if (stopped) return;
             listener.onState(this, "listening", "");
@@ -169,7 +183,10 @@ final class ListenSession {
                 else if (op == 0x1 && !stopped) {
                     String json = new String(p, StandardCharsets.UTF_8);
                     liveness.message(SystemClock.elapsedRealtime(), json);
+                    boolean first = greeted.getCount() > 0;
+                    if (first) helloSeen = AssistantSwitch.opensMic(json);
                     listener.onMessage(this, json);
+                    if (first) greeted.countDown();
                 } else if (op == 0x2 && !stopped) {
                     liveness.frame(SystemClock.elapsedRealtime());
                     listener.onAudio(this, p);
@@ -177,6 +194,7 @@ final class ListenSession {
             }
         } catch (IOException ignored) {
         }
+        greeted.countDown();
         if (!stopped) closeQuietly();
     }
 
