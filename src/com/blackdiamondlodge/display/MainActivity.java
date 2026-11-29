@@ -142,6 +142,8 @@ public class MainActivity extends Activity {
     private int wakes;
     /** Set by the page (BDHDisplay.listenHold) while it plays sound the mic shouldn't hear. */
     private final ListenHold listenHold = new ListenHold();
+    /** The hub's voice assistant switch (1.16): off = no listen socket, mic not opened for it. */
+    private final AssistantSwitch assistantSwitch = new AssistantSwitch();
     private String holdLogged;
     private int holds;
     private View micDot, wakeFlash;
@@ -219,6 +221,7 @@ public class MainActivity extends Activity {
                 String reply = url == null ? null : httpGet(url);
                 h.post(() -> {
                     if (reply == null) return; // hub unreachable: keep whatever we have
+                    Boolean on = AssistantSwitch.fromKiosk(reply);
                     String origin = ListenTarget.voiceOrigin(reply);
                     if (origin == null ? listenOrigin != null : !origin.equals(listenOrigin)) {
                         log("listen: voice app " + (origin == null ? "gone" : "at " + origin));
@@ -226,6 +229,8 @@ public class MainActivity extends Activity {
                         listenFailures = 0;
                         stopListen("voice app moved");
                     }
+                    // Hubs without the switch: a listed voice app means on.
+                    setAssistantEnabled(on != null ? on : origin != null, "hub");
                     ensureListen();
                 });
             });
@@ -257,6 +262,7 @@ public class MainActivity extends Activity {
     private void ensureListen() {
         h.removeCallbacks(listenRetry);
         if (listen != null || destroyed || paused || listenOrigin == null) return;
+        if (!assistantSwitch.allowsListen()) { setListenState("voice assistant off"); return; }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             setListenState("no mic permission");
             return;
@@ -274,6 +280,27 @@ public class MainActivity extends Activity {
         listen = new ListenSession(t, listenListener, listenHold);
         setListenState("connecting " + t);
         listen.start();
+    }
+
+    /**
+     * Follows the hub's voice assistant switch. Off: drop the listen socket (and its mic) and
+     * don't reconnect until it's back on. On: listen again now, rediscovering the app if the
+     * hub left it out while off. Talk-back is unaffected. UI thread.
+     */
+    private void setAssistantEnabled(boolean on, String from) {
+        if (!assistantSwitch.set(on)) return;
+        log("listen: voice assistant " + (on ? "on" : "off") + " (" + from + ")");
+        listenOffUntil = 0;
+        listenFailures = 0;
+        if (!on) {
+            stopListen("voice assistant off");
+            setListenState("voice assistant off");
+        } else if (listenOrigin == null) {
+            h.removeCallbacks(listenDiscover);
+            h.post(listenDiscover);
+        } else {
+            ensureListen();
+        }
     }
 
     private void stopListen(String why) {
@@ -333,6 +360,8 @@ public class MainActivity extends Activity {
                 String type = ListenTarget.field(json, "type");
                 if ("wake".equals(type)) {
                     onWake(ListenTarget.field(json, "word"), ListenTarget.num(json, "score"));
+                } else if (AssistantSwitch.offMessage(json)) {
+                    setAssistantEnabled(false, "voice app");
                 } else if ("config".equals(type) && Boolean.FALSE.equals(ListenTarget.bool(json, "listen"))) {
                     listenOffUntil = SystemClock.elapsedRealtime() + LISTEN_OFF_RETRY_MS;
                     stopListen("listening off in the voice app");
@@ -608,6 +637,7 @@ public class MainActivity extends Activity {
                 .put("socket", listenSocketJson(s))
                 .put("last_wake", lastWake == null ? JSONObject.NULL : lastWake)
                 .put("hold", holdJson())
+                .put("assistant_switch", assistantSwitch.off() ? "off" : "on")
                 .put("assistant", assistantJson());
     }
 
@@ -1140,6 +1170,16 @@ public class MainActivity extends Activity {
          * Keeps the wake-word mic quiet for {@code seconds} (renew to extend, 0 to release), e.g. while
          * a camera plays sound out of the speaker. The listen socket gets silence meanwhile.
          */
+        /**
+         * The hub's voice assistant switch, from the home page (1.16): false drops the wake-word
+         * socket and its mic at once and keeps it closed; true listens again. Only the assistant:
+         * talkStart still opens the mic.
+         */
+        @JavascriptInterface
+        public void assistantEnabled(boolean on) {
+            h.post(() -> setAssistantEnabled(on, "page"));
+        }
+
         @JavascriptInterface
         public boolean listenHold(String reason, int seconds) {
             boolean held = listenHold.set(reason, seconds, SystemClock.elapsedRealtime());

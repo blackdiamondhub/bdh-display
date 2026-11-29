@@ -88,6 +88,23 @@ the mic open, so listening resumes at once.
 - Starting, releasing and lapsing are logged (`listen: held (...)`), not each renewal.
 - `/status` → `listen.hold` shows `reason`, `remaining_s` and `holds` (count).
 
+### Voice assistant switch (1.16)
+
+The hub has an on/off switch for the voice assistant (the home screen's "Voice assistant off" button,
+Settings → Voice assistant, or apps such as stays). Off means the display opens no listen socket
+and so never opens the mic for wake-word listening. It covers the assistant only: doorbell
+talk-back (`talkStart`) opens the mic as before.
+
+- The home page calls `BDHDisplay.assistantEnabled(on)`; off drops the listen socket and releases
+  its mic at once, on listens again (rediscovering the voice app if needed).
+- Discovery reads `assistant.enabled` from `/display/api/kiosk/` (the hub leaves the voice app out
+  while off). Hubs without the switch: a listed voice app means on.
+- The voice app (0.3.0b3+) answers a connect with `config` `listen:false` + `assistant_off:true`
+  instead of `hello` while off. The display stops and stays off until the page or discovery says on.
+- The mic is opened only after the app's `hello` (any app version): a refusal never opens it.
+- `/status` → `listen.assistant_switch` is `on` or `off`; changes are logged
+  (`listen: voice assistant off (page)`).
+
 ### Voice assistant conversations (1.13)
 
 The voice app (0.2+) holds a spoken conversation with the assistant after a wake on the same
