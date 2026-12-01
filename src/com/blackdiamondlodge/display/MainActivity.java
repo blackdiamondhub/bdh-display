@@ -131,6 +131,8 @@ public class MainActivity extends Activity {
     /** A session that got its hello and lived this long was good: restart the backoff. */
     private static final long LISTEN_HEALTHY_MS = 30_000;
     private volatile ListenSession listen;
+    /** The hub page's screen id (BDHDisplay.screenId), passed on to the voice app; "" until set. */
+    private volatile String screenId = "";
     private String listenOrigin;
     private String listenState = "idle";
     private int listenFailures;
@@ -275,7 +277,7 @@ public class MainActivity extends Activity {
             h.postDelayed(listenRetry, listenOffUntil - now);
             return;
         }
-        ListenTarget t = ListenTarget.of(listenOrigin, localIp(), versionName());
+        ListenTarget t = ListenTarget.of(listenOrigin, localIp(), versionName(), screenId);
         if (t == null) { setListenState("bad origin " + listenOrigin); return; }
         listen = new ListenSession(t, listenListener, listenHold);
         setListenState("connecting " + t);
@@ -355,6 +357,9 @@ public class MainActivity extends Activity {
                 h.post(() -> { if (listen == s) onAssistant(m, json); });
                 return;
             }
+            // The page may have got a new screen id while this socket was connecting.
+            String sm = ListenTarget.screenMessage(screenId);
+            if (sm != null && "hello".equals(ListenTarget.field(json, "type"))) s.sendText(sm);
             h.post(() -> {
                 if (listen != s) return;
                 String type = ListenTarget.field(json, "type");
@@ -1175,6 +1180,20 @@ public class MainActivity extends Activity {
          * socket and its mic at once and keeps it closed; true listens again. Only the assistant:
          * talkStart still opens the mic.
          */
+        /**
+         * The hub's id for the page on this screen (1.17), from {@code ws/hub/alerts/}: passed to
+         * the voice app (listen URL, or a {@code screen} message on a live socket) so what the
+         * assistant shows reaches this screen. A new page load brings a new id.
+         */
+        @JavascriptInterface
+        public void screenId(String id) {
+            String msg = ListenTarget.screenMessage(id);
+            if (msg == null || id.equals(screenId)) return;
+            screenId = id;
+            ListenSession l = listen;
+            if (l != null) l.sendText(msg);
+        }
+
         @JavascriptInterface
         public void assistantEnabled(boolean on) {
             h.post(() -> setAssistantEnabled(on, "page"));

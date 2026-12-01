@@ -105,6 +105,16 @@ talk-back (`talkStart`) opens the mic as before.
 - `/status` → `listen.assistant_switch` is `on` or `off`; changes are logged
   (`listen: voice assistant off (page)`).
 
+### Screen id (1.17)
+
+The hub gives each page connection (`ws/hub/alerts/`) a signed screen id and the page hands it to
+the display with `BDHDisplay.screenId(id)`. The display puts it on the listen URL (`&screen=<id>`)
+and, when it changes on a live socket (the page reloaded), sends `{"type":"screen","id":...}`
+(and again after each `hello`, in case it changed while connecting). The voice app passes it to the
+hub when it opens the assistant's tool session, so a page the assistant shows ("show me the menu")
+pops up on this screen and nowhere else. Displays before 1.17 send none; the hub then only binds
+the assistant to a screen when exactly one display is connected from that address.
+
 ### Voice assistant conversations (1.13)
 
 The voice app (0.2+) holds a spoken conversation with the assistant after a wake on the same

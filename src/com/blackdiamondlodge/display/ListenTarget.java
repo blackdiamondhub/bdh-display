@@ -46,16 +46,35 @@ final class ListenTarget {
 
     /** Listen target for an app origin (plain http only), or null. */
     static ListenTarget of(String origin, String displayIp, String version) {
+        return of(origin, displayIp, version, null);
+    }
+
+    /**
+     * Same, with the hub page's screen id (1.17) so the assistant can show things on this
+     * screen; left out when empty or malformed.
+     */
+    static ListenTarget of(String origin, String displayIp, String version, String screenId) {
         if (origin == null) return null;
         try {
             URI u = URI.create(origin);
             if (!"http".equals(u.getScheme()) || u.getHost() == null) return null;
             int port = u.getPort() < 0 ? 80 : u.getPort();
             String q = "?display=" + enc(displayIp == null ? "" : displayIp) + "&v=" + enc(version == null ? "" : version);
+            if (validScreenId(screenId)) q += "&screen=" + enc(screenId);
             return new ListenTarget(u.getHost(), port, PATH + q);
         } catch (Exception e) {
             return null;
         }
+    }
+
+    /** Whether {@code id} looks like a hub screen id (letters, digits and {@code _:.-}, up to 200). */
+    static boolean validScreenId(String id) {
+        return id != null && id.matches("[A-Za-z0-9_:.-]{1,200}");
+    }
+
+    /** The listen-socket message handing the voice app a new screen id, or null if it's invalid. */
+    static String screenMessage(String id) {
+        return validScreenId(id) ? "{\"type\":\"screen\",\"id\":\"" + id + "\"}" : null;
     }
 
     /** Reconnect delay after {@code failures} consecutive failures: 1 s doubling, capped at 30 s. */
