@@ -23,6 +23,13 @@ public final class ListenTargetTest {
         eq("ws url", t.toString(), "ws://192.168.10.216:9110/voice/api/listen?display=192.168.10.195&v=1.11");
         eq("query escaped", ListenTarget.of("http://h:1", "a b&c", null).path, "/voice/api/listen?display=a%20b%26c&v=");
         eq("default port", ListenTarget.of("http://h", "x", "1").port, 80);
+        eq("screen id", ListenTarget.of("http://h:1", "x", "1", "AbC:9_z.-q").path, "/voice/api/listen?display=x&v=1&screen=AbC%3A9_z.-q");
+        eq("no screen id", ListenTarget.of("http://h:1", "x", "1", "").path, "/voice/api/listen?display=x&v=1");
+        eq("bad screen id dropped", ListenTarget.of("http://h:1", "x", "1", "a b\"").path, "/voice/api/listen?display=x&v=1");
+        eq("screen message", ListenTarget.screenMessage("ab:c"), "{\"type\":\"screen\",\"id\":\"ab:c\"}");
+        eq("screen message rejects quotes", ListenTarget.screenMessage("a\"}"), null);
+        eq("screen id too long", ListenTarget.validScreenId("x".repeat(201)), false);
+        eq("screen id null", ListenTarget.validScreenId(null), false);
         eq("https refused (plain socket only)", ListenTarget.of("https://h:443", "x", "1"), null);
         eq("null origin", ListenTarget.of(null, "x", "1"), null);
 
