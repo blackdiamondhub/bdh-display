@@ -19,6 +19,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.webkit.ConsoleMessage;
+import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.RenderProcessGoneDetail;
@@ -26,6 +27,8 @@ import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
+import android.webkit.WebMessage;
+import android.webkit.WebMessagePort;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -162,6 +165,16 @@ public class MainActivity extends Activity {
     private TextView assistantLabel, assistantCaption;
     private View assistantDot;
 
+    // ---- Remote sign-in (RemoteSignin, 1.18) ----
+    private RemoteSignin signin;
+    private HandlerThread signinThread;
+    private Handler signinH;
+    /** Which document may use the sign-in port (UI thread). */
+    private final WallBridge wallBridge = new WallBridge();
+    /** This app's end of the current hub page's port, or null. */
+    private WebMessagePort wallPort;
+    private final java.security.SecureRandom random = new java.security.SecureRandom();
+
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -177,6 +190,23 @@ public class MainActivity extends Activity {
         diagThread = new HandlerThread("diag");
         diagThread.start();
         diag = new Handler(diagThread.getLooper());
+        signinThread = new HandlerThread("signin");
+        signinThread.start();
+        signinH = new Handler(signinThread.getLooper());
+        signin = new RemoteSignin(new RemoteSignin.Store() {
+            @Override public String get(String k) { return prefs.getString(k, null); }
+            @Override public void put(Map<String, String> v) {
+                SharedPreferences.Editor e = prefs.edit();
+                for (Map.Entry<String, String> x : v.entrySet()) {
+                    if (x.getValue() == null) e.remove(x.getKey()); else e.putString(x.getKey(), x.getValue());
+                }
+                e.commit();
+            }
+        }, new RemoteSignin.Cookies() {
+            @Override public String get(String url) { return CookieManager.getInstance().getCookie(url); }
+            @Override public void set(String url, String c) { CookieManager.getInstance().setCookie(url, c); }
+            @Override public void flush() { CookieManager.getInstance().flush(); }
+        }, random, versionName());
         marker = new RunMarker(new File(getFilesDir(), "run.marker"));
         checkPreviousRun();
         bump("starts");
@@ -789,6 +819,9 @@ public class MainActivity extends Activity {
         public void onPageStarted(WebView v, String url, android.graphics.Bitmap icon) {
             mainFrameError = false;
             currentUrl = url;
+            // A new document: the old one's sign-in port is dead.
+            wallBridge.pageStarted();
+            closeWallPort();
             log("page started " + url);
         }
 
@@ -798,6 +831,7 @@ public class MainActivity extends Activity {
             if (!mainFrameError) {
                 overlay.setVisibility(View.GONE);
                 retryDelayMs = 5_000;
+                wallScreenPageLoaded(v, url);
             }
         }
 
@@ -1208,6 +1242,90 @@ public class MainActivity extends Activity {
         }
     }
 
+    // ---- Remote sign-in ------------------------------------------------------------
+    // The page talks to RemoteSignin only over a message port this app hands the
+    // top-level hub document (WallBridge). No @JavascriptInterface method can sign
+    // in or set up: an app's iframe sees BDHDisplay too, but never gets the port.
+
+    /** UI thread. */
+    private void closeWallPort() {
+        if (wallPort != null) {
+            try { wallPort.close(); } catch (Exception ignored) { }
+            wallPort = null;
+        }
+    }
+
+    /** UI thread, a top-frame page finished loading: hand a hub page its port, then check in (if set up). */
+    private void wallScreenPageLoaded(WebView v, String url) {
+        if (v != web) return;
+        final int gen = wallBridge.offer(hubUrl, url);
+        if (gen < 0) return;
+        final String hub = hubUrl;
+        final WebMessagePort[] ports;
+        try {
+            ports = v.createWebMessageChannel();
+        } catch (Exception e) {
+            DebugLog.w("signin: no message channel: " + e);
+            return;
+        }
+        closeWallPort();
+        wallPort = ports[0];
+        final WebMessagePort mine = ports[0];
+        mine.setWebMessageCallback(new WebMessagePort.WebMessageCallback() {
+            @Override
+            public void onMessage(WebMessagePort port, WebMessage message) {
+                wallMessage(gen, mine, message == null ? null : message.getData());
+            }
+        }, h);
+        // Delivered to the main frame only, and only if its origin is the hub's.
+        v.postWebMessage(new WebMessage(WallBridge.HELLO, new WebMessagePort[]{ports[1]}),
+                Uri.parse(RemoteSignin.origin(hub)));
+        boolean enrolled = signin.enrolledFor(hub);
+        toPage(gen, mine, WallBridge.hello(enrolled));
+        if (!enrolled) return;
+        signinH.post(() -> {
+            RemoteSignin.CheckIn c = signin.checkIn(hub, () -> wallBridge.alive(gen));
+            if (c == null || c.fenced) return;
+            if (c.forgotten) log("signin: removed at the hub, credential forgotten");
+            else if (!c.ok) DebugLog.w("signin: check-in failed");
+            if (c.ok && c.cookieChanged) h.post(() -> toPage(gen, mine, WallBridge.CHECKED_IN));
+        });
+    }
+
+    /** UI thread: a message on the port handed out under {@code gen}. */
+    private void wallMessage(int gen, WebMessagePort port, String data) {
+        if (web == null || port != wallPort || !wallBridge.current(gen, hubUrl, web.getUrl())) {
+            DebugLog.w("signin: refused a message from a page that's gone");
+            return;
+        }
+        final WallBridge.Msg m = WallBridge.parse(data);
+        if (m == null) {
+            DebugLog.w("signin: refused a malformed message");
+            return;
+        }
+        final String hub = hubUrl;
+        // Fenced by document: if the page navigates before the worker runs (or while the
+        // hub answers), nothing is sent for it and no sign-in cookie is installed.
+        final RemoteSignin.Fence fence = () -> wallBridge.alive(gen);
+        signinH.post(() -> {
+            String result = WallBridge.ENROL.equals(m.type) ? signin.enrol(hub, m.code, m.csrf, fence)
+                    : signin.redeem(hub, m.grant, fence);
+            boolean ok = result.startsWith("{\"ok\":true");
+            log("signin: " + (WallBridge.ENROL.equals(m.type) ? (ok ? "set up" : "set-up failed " + result)
+                    : (ok ? "signed in" : "not signed in " + result)));
+            h.post(() -> toPage(gen, port, WallBridge.reply(m.type, result)));
+        });
+    }
+
+    /** UI thread: to the page on {@code port}, if it is still the one showing. */
+    private void toPage(int gen, WebMessagePort port, String json) {
+        if (web == null || port != wallPort || !wallBridge.current(gen, hubUrl, web.getUrl())) return;
+        try {
+            port.postMessage(new WebMessage(json));
+        } catch (Exception e) {
+            DebugLog.w("signin: page port closed: " + e);
+        }
+    }
     /** Logs a hold starting or ending (not every renewal). UI thread. */
     private void logHold(String why) {
         if (why == null ? holdLogged == null : why.equals(holdLogged)) return;
@@ -1322,6 +1440,7 @@ public class MainActivity extends Activity {
                 .put("app", "bdh-display").put("version", versionName()).put("webview", webViewVersion())
                 .put("android", android.os.Build.VERSION.RELEASE).put("model", android.os.Build.MODEL)
                 .put("ip", localIp()).put("hub", hubUrl).put("url", currentUrl)
+                .put("remote_signin", signin != null && signin.enrolledFor(hubUrl))
                 .put("uptime_s", up).put("crashes", crashes).put("hangs", hangs)
                 .put("load_errors", loadErrors).put("recycles", recycles)
                 .put("main_frame_error", mainFrameError)
@@ -1740,6 +1859,7 @@ public class MainActivity extends Activity {
             marker.clear();
         }
         diagThread.quitSafely();
+        signinThread.quitSafely();
         super.onDestroy();
     }
 }

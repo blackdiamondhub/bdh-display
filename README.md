@@ -115,6 +115,34 @@ hub when it opens the assistant's tool session, so a page the assistant shows ("
 pops up on this screen and nowhere else. Displays before 1.17 send none; the hub then only binds
 the assistant to a screen when exactly one display is connected from that address.
 
+## Remote sign-in (1.18)
+
+An admin can sign a wall screen in or out from the hub's Settings → Wall screens, and the hub can
+sign every set-up screen in for an admin stay (`RemoteSignin`).
+
+- **Set-up**: an admin signed in at the screen opens Settings → Wall screens there and taps
+  *Set up remote sign-in*. The page gets a one-use code from the hub and sends
+  `{t:"enrol", code, csrf}` on the sign-in port (below). The app makes a random 32-byte secret, posts it with
+  the code, the WebView's session cookie and the page's CSRF token to `/wall-screens/device/enrol/`,
+  and keeps it in the app's preferences, pinned to that hub's origin. Page script never sees it.
+  Settings → *Remove* at the hub makes the next check-in get a 401; the app forgets the secret.
+- **Check-in**: on every hub page load the app posts `/wall-screens/device/check-in/` with
+  `Authorization: BDH-Screen <id>:<secret>` and the WebView's cookie. The hub ties that session to
+  the screen and returns its CSRF token. If the session cookie changed, the page reconnects its
+  alerts socket (`{t:"checkedIn"}` on the port).
+- **Sign-in**: the hub sends a one-use grant (60 s) to that page's own socket; the page sends
+  `{t:"redeem", grant}` on the port. The app posts it to `/wall-screens/device/redeem/` with the
+  credential, the WebView's own session cookie and the CSRF token, installs the rotated session
+  cookie for the hub origin only, and answers on the port (`{t:"result", r:{ok,name,reason}}`).
+- **Only the top-level hub document**: when a hub page finishes loading, the app makes a message
+  channel and posts one end with `WebView.postWebMessage` targeted at the hub's origin, which Chromium
+  delivers to the main frame only, and only if its origin matches (`WallBridge`). An app's iframe (the
+  app port, another origin) or another site never gets the port, and there's no `@JavascriptInterface`
+  method that signs in or sets up. Each new document bumps a generation: messages on (and replies to)
+  a port handed to an earlier document are dropped. The page never names a URL: every post goes to
+  the configured hub's origin, and the credential only to the origin it was made for.
+- Nothing logs grants, codes, secrets or cookies.
+
 ### Voice assistant conversations (1.13)
 
 The voice app (0.2+) holds a spoken conversation with the assistant after a wake on the same
