@@ -92,13 +92,6 @@ public final class RemoteSigninTest {
         eq("bad never same", RemoteSignin.sameOrigin("about:blank", "about:blank"), false);
 
         SecureRandom r = new SecureRandom();
-        String n = RemoteSignin.newNonce(r);
-        eq("nonce shape", RemoteSignin.NONCE.matcher(n).matches(), true);
-        eq("nonce ok", RemoteSignin.nonceOk(n, n), true);
-        eq("nonce other", RemoteSignin.nonceOk(n, RemoteSignin.newNonce(r)), false);
-        eq("nonce none yet", RemoteSignin.nonceOk(null, n), false);
-        eq("nonce null", RemoteSignin.nonceOk(n, null), false);
-        eq("nonce prefix", RemoteSignin.nonceOk(n, n.substring(0, 16)), false);
         eq("secret shape", RemoteSignin.SECRET.matcher(RemoteSignin.token(r, 32)).matches(), true);
         eq("secrets differ", RemoteSignin.token(r, 32).equals(RemoteSignin.token(r, 32)), false);
 

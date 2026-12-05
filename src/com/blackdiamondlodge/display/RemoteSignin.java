@@ -6,7 +6,6 @@ import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -20,7 +19,8 @@ import java.util.regex.Pattern;
  * Remote sign-in (1.18): an admin signs this screen in from the hub's Settings.
  *
  * <p>The hub sends the page's own socket a one-use grant; the page hands it to
- * {@code BDHDisplay.redeemSignin}, and this class posts it to the hub with the
+ * this app over the message port only the top-level hub page gets ({@link WallBridge}),
+ * and this class posts it to the hub with the
  * screen's credential, the WebView's own session cookie and its CSRF token. The
  * hub signs that session in and rotates it; the new cookie is installed for the
  * hub's origin only. The credential (a random secret made here when an admin set
@@ -32,7 +32,6 @@ import java.util.regex.Pattern;
  */
 final class RemoteSignin {
     static final Pattern TOKEN = Pattern.compile("[A-Za-z0-9_-]{20,100}");
-    static final Pattern NONCE = Pattern.compile("[A-Za-z0-9_-]{16,64}");
     static final Pattern CSRF = Pattern.compile("[A-Za-z0-9_-]{16,128}");
     static final Pattern ID = Pattern.compile("[A-Za-z0-9_-]{8,64}");
     static final Pattern SECRET = Pattern.compile("[A-Za-z0-9_-]{32,128}");
@@ -89,8 +88,6 @@ final class RemoteSignin {
         this.version = version == null ? "" : version.replaceAll("[^0-9A-Za-z._-]", "");
     }
 
-    // ---- Pure helpers -----------------------------------------------------------
-
     /** "http://host:port" (lower case, default port dropped) of an http(s) URL, or null. */
     static String origin(String url) {
         if (url == null) return null;
@@ -117,16 +114,6 @@ final class RemoteSignin {
         byte[] b = new byte[bytes];
         r.nextBytes(b);
         return Base64.getUrlEncoder().withoutPadding().encodeToString(b);
-    }
-
-    /** The per-page nonce that proves a bridge call came from the top-level hub page. */
-    static String newNonce(SecureRandom r) {
-        return token(r, 18);
-    }
-
-    static boolean nonceOk(String want, String got) {
-        if (want == null || got == null || !NONCE.matcher(got).matches()) return false;
-        return MessageDigest.isEqual(want.getBytes(StandardCharsets.US_ASCII), got.getBytes(StandardCharsets.US_ASCII));
     }
 
     /** A string value from a flat JSON object, still JSON-escaped (safe inside "..."), or null. */

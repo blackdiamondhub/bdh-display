@@ -121,24 +121,26 @@ An admin can sign a wall screen in or out from the hub's Settings → Wall scree
 sign every set-up screen in for an admin stay (`RemoteSignin`).
 
 - **Set-up**: an admin signed in at the screen opens Settings → Wall screens there and taps
-  *Set up remote sign-in*. The page gets a one-use code from the hub and calls
-  `BDHDisplay.enrollScreen(code, csrf, nonce)`. The app makes a random 32-byte secret, posts it with
+  *Set up remote sign-in*. The page gets a one-use code from the hub and sends
+  `{t:"enrol", code, csrf}` on the sign-in port (below). The app makes a random 32-byte secret, posts it with
   the code, the WebView's session cookie and the page's CSRF token to `/wall-screens/device/enrol/`,
   and keeps it in the app's preferences, pinned to that hub's origin. Page script never sees it.
   Settings → *Remove* at the hub makes the next check-in get a 401; the app forgets the secret.
 - **Check-in**: on every hub page load the app posts `/wall-screens/device/check-in/` with
   `Authorization: BDH-Screen <id>:<secret>` and the WebView's cookie. The hub ties that session to
   the screen and returns its CSRF token. If the session cookie changed, the page reconnects its
-  alerts socket (`BDHWallScreen.checkedIn(true)`).
-- **Sign-in**: the hub sends a one-use grant (60 s) to that page's own socket; the page calls
-  `BDHDisplay.redeemSignin(grant, nonce)`. The app posts it to `/wall-screens/device/redeem/` with the
+  alerts socket (`{t:"checkedIn"}` on the port).
+- **Sign-in**: the hub sends a one-use grant (60 s) to that page's own socket; the page sends
+  `{t:"redeem", grant}` on the port. The app posts it to `/wall-screens/device/redeem/` with the
   credential, the WebView's own session cookie and the CSRF token, installs the rotated session
-  cookie for the hub origin only, and tells the page (`BDHWallScreen.result({ok,name,reason})`).
-- **Only the top-level hub page**: the app gives each hub page load a nonce through
-  `evaluateJavascript`, which runs in the top frame only (`BDHWallScreen.ready(nonce)`). Calls with
-  any other nonce, or while the top frame isn't on the hub's origin, are dropped, so an app iframe
-  (another origin, the app port) or another site can't use the bridge. The page never names a URL:
-  every post goes to the configured hub's origin, and the credential only to the origin it was made for.
+  cookie for the hub origin only, and answers on the port (`{t:"result", r:{ok,name,reason}}`).
+- **Only the top-level hub document**: when a hub page finishes loading, the app makes a message
+  channel and posts one end with `WebView.postWebMessage` targeted at the hub's origin, which Chromium
+  delivers to the main frame only, and only if its origin matches (`WallBridge`). An app's iframe (the
+  app port, another origin) or another site never gets the port, and there's no `@JavascriptInterface`
+  method that signs in or sets up. Each new document bumps a generation: messages on (and replies to)
+  a port handed to an earlier document are dropped. The page never names a URL: every post goes to
+  the configured hub's origin, and the credential only to the origin it was made for.
 - Nothing logs grants, codes, secrets or cookies.
 
 ### Voice assistant conversations (1.13)

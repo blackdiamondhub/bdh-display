@@ -27,6 +27,8 @@ import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
+import android.webkit.WebMessage;
+import android.webkit.WebMessagePort;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -167,8 +169,10 @@ public class MainActivity extends Activity {
     private RemoteSignin signin;
     private HandlerThread signinThread;
     private Handler signinH;
-    /** This page load's nonce, given only to the top-level hub page; "" between loads. */
-    private volatile String pageNonce = "";
+    /** Which document may use the sign-in port (UI thread). */
+    private final WallBridge wallBridge = new WallBridge();
+    /** This app's end of the current hub page's port, or null. */
+    private WebMessagePort wallPort;
     private final java.security.SecureRandom random = new java.security.SecureRandom();
 
     @Override
@@ -815,8 +819,9 @@ public class MainActivity extends Activity {
         public void onPageStarted(WebView v, String url, android.graphics.Bitmap icon) {
             mainFrameError = false;
             currentUrl = url;
-            // A new page: the old one's nonce is void, the new one gets its own once loaded.
-            pageNonce = RemoteSignin.sameOrigin(hubUrl, url) ? RemoteSignin.newNonce(random) : "";
+            // A new document: the old one's sign-in port is dead.
+            wallBridge.pageStarted();
+            closeWallPort();
             log("page started " + url);
         }
 
@@ -1235,78 +1240,88 @@ public class MainActivity extends Activity {
             h.post(() -> logHold(why));
             return held;
         }
-
-        /**
-         * Remote sign-in (1.18): the page hands over a grant the hub sent its own socket.
-         * Only the top-level hub page can call this (the nonce it got from {@link #wallScreenPageLoaded});
-         * an app iframe or another origin can't. The page can't say where the grant goes.
-         */
-        @JavascriptInterface
-        public void redeemSignin(String grant, String nonce) {
-            if (!RemoteSignin.nonceOk(pageNonce, nonce) || grant == null || !RemoteSignin.TOKEN.matcher(grant).matches()) {
-                DebugLog.w("signin: refused a call that isn't the hub page's");
-                return;
-            }
-            h.post(() -> {
-                final String hub = hubUrl;
-                if (!onHubPage(nonce)) { DebugLog.w("signin: refused, not the top-level hub page"); return; }
-                signinH.post(() -> {
-                    String result = signin.redeem(hub, grant);
-                    log("signin: " + (result.startsWith("{\"ok\":true") ? "signed in" : "not signed in " + result));
-                    h.post(() -> pageCall(nonce, "result", result));
-                });
-            });
-        }
-
-        /** Settings on this screen: set it up for remote sign-in (the page's one-use code and CSRF token). */
-        @JavascriptInterface
-        public void enrollScreen(String code, String csrf, String nonce) {
-            if (!RemoteSignin.nonceOk(pageNonce, nonce)) {
-                DebugLog.w("signin: refused a set-up call that isn't the hub page's");
-                return;
-            }
-            h.post(() -> {
-                final String hub = hubUrl;
-                if (!onHubPage(nonce)) { DebugLog.w("signin: set-up refused, not the top-level hub page"); return; }
-                signinH.post(() -> {
-                    String result = signin.enrol(hub, code, csrf);
-                    log("signin: set-up " + (result.startsWith("{\"ok\":true") ? "done" : "failed " + result));
-                    h.post(() -> pageCall(nonce, "enrolled", result));
-                });
-            });
-        }
     }
 
     // ---- Remote sign-in ------------------------------------------------------------
+    // The page talks to RemoteSignin only over a message port this app hands the
+    // top-level hub document (WallBridge). No @JavascriptInterface method can sign
+    // in or set up: an app's iframe sees BDHDisplay too, but never gets the port.
 
-    /** UI thread: the top frame still shows the hub page that got {@code nonce}. */
-    private boolean onHubPage(String nonce) {
-        return web != null && RemoteSignin.nonceOk(pageNonce, nonce) && RemoteSignin.sameOrigin(hubUrl, web.getUrl());
+    /** UI thread. */
+    private void closeWallPort() {
+        if (wallPort != null) {
+            try { wallPort.close(); } catch (Exception ignored) { }
+            wallPort = null;
+        }
     }
 
-    /** UI thread: calls BDHWallScreen.<fn>(json) in the page that got {@code nonce}, if it's still there. */
-    private void pageCall(String nonce, String fn, String json) {
-        if (!onHubPage(nonce)) return;
-        web.evaluateJavascript("window.BDHWallScreen&&BDHWallScreen." + fn + "(" + json + ")", null);
-    }
-
-    /** UI thread, a hub page finished loading: give it its nonce, then check in (if set up). */
+    /** UI thread, a top-frame page finished loading: hand a hub page its port, then check in (if set up). */
     private void wallScreenPageLoaded(WebView v, String url) {
-        final String nonce = pageNonce;
-        if (nonce.isEmpty() || v != web || !RemoteSignin.sameOrigin(hubUrl, url)) return;
-        // evaluateJavascript runs in the top frame only, so iframes never see the nonce.
-        v.evaluateJavascript("window.BDHWallScreen&&BDHWallScreen.ready('" + nonce + "')", null);
+        if (v != web) return;
+        final int gen = wallBridge.offer(hubUrl, url);
+        if (gen < 0) return;
         final String hub = hubUrl;
-        if (!signin.enrolledFor(hub)) return;
+        final WebMessagePort[] ports;
+        try {
+            ports = v.createWebMessageChannel();
+        } catch (Exception e) {
+            DebugLog.w("signin: no message channel: " + e);
+            return;
+        }
+        closeWallPort();
+        wallPort = ports[0];
+        final WebMessagePort mine = ports[0];
+        mine.setWebMessageCallback(new WebMessagePort.WebMessageCallback() {
+            @Override
+            public void onMessage(WebMessagePort port, WebMessage message) {
+                wallMessage(gen, mine, message == null ? null : message.getData());
+            }
+        }, h);
+        // Delivered to the main frame only, and only if its origin is the hub's.
+        v.postWebMessage(new WebMessage(WallBridge.HELLO, new WebMessagePort[]{ports[1]}),
+                Uri.parse(RemoteSignin.origin(hub)));
+        boolean enrolled = signin.enrolledFor(hub);
+        toPage(gen, mine, WallBridge.hello(enrolled));
+        if (!enrolled) return;
         signinH.post(() -> {
             RemoteSignin.CheckIn c = signin.checkIn(hub);
             if (c == null) return;
             if (c.forgotten) log("signin: removed at the hub, credential forgotten");
             else if (!c.ok) DebugLog.w("signin: check-in failed");
-            if (c.ok && c.cookieChanged) h.post(() -> pageCall(nonce, "checkedIn", "true"));
+            if (c.ok && c.cookieChanged) h.post(() -> toPage(gen, mine, WallBridge.CHECKED_IN));
         });
     }
 
+    /** UI thread: a message on the port handed out under {@code gen}. */
+    private void wallMessage(int gen, WebMessagePort port, String data) {
+        if (web == null || port != wallPort || !wallBridge.current(gen, hubUrl, web.getUrl())) {
+            DebugLog.w("signin: refused a message from a page that's gone");
+            return;
+        }
+        final WallBridge.Msg m = WallBridge.parse(data);
+        if (m == null) {
+            DebugLog.w("signin: refused a malformed message");
+            return;
+        }
+        final String hub = hubUrl;
+        signinH.post(() -> {
+            String result = WallBridge.ENROL.equals(m.type) ? signin.enrol(hub, m.code, m.csrf) : signin.redeem(hub, m.grant);
+            boolean ok = result.startsWith("{\"ok\":true");
+            log("signin: " + (WallBridge.ENROL.equals(m.type) ? (ok ? "set up" : "set-up failed " + result)
+                    : (ok ? "signed in" : "not signed in " + result)));
+            h.post(() -> toPage(gen, port, WallBridge.reply(m.type, result)));
+        });
+    }
+
+    /** UI thread: to the page on {@code port}, if it is still the one showing. */
+    private void toPage(int gen, WebMessagePort port, String json) {
+        if (web == null || port != wallPort || !wallBridge.current(gen, hubUrl, web.getUrl())) return;
+        try {
+            port.postMessage(new WebMessage(json));
+        } catch (Exception e) {
+            DebugLog.w("signin: page port closed: " + e);
+        }
+    }
     /** Logs a hold starting or ending (not every renewal). UI thread. */
     private void logHold(String why) {
         if (why == null ? holdLogged == null : why.equals(holdLogged)) return;
