@@ -1304,8 +1304,12 @@ public class MainActivity extends Activity {
             return;
         }
         final String hub = hubUrl;
+        // Fenced by document: if the page navigates before the worker runs (or while the
+        // hub answers), nothing is sent for it and no sign-in cookie is installed.
+        final RemoteSignin.Fence fence = () -> wallBridge.alive(gen);
         signinH.post(() -> {
-            String result = WallBridge.ENROL.equals(m.type) ? signin.enrol(hub, m.code, m.csrf) : signin.redeem(hub, m.grant);
+            String result = WallBridge.ENROL.equals(m.type) ? signin.enrol(hub, m.code, m.csrf, fence)
+                    : signin.redeem(hub, m.grant, fence);
             boolean ok = result.startsWith("{\"ok\":true");
             log("signin: " + (WallBridge.ENROL.equals(m.type) ? (ok ? "set up" : "set-up failed " + result)
                     : (ok ? "signed in" : "not signed in " + result)));

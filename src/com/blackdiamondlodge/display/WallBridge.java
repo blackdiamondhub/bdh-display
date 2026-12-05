@@ -49,6 +49,15 @@ final class WallBridge {
         return gen >= 0 && gen == generation && offered == gen && RemoteSignin.sameOrigin(hubUrl, topUrl);
     }
 
+    /**
+     * Thread-safe, for the worker: whether the document the port was handed out
+     * under {@code gen} is still the one showing. A new document (navigation,
+     * reload) bumps the generation first, so work queued for the old one stops.
+     */
+    synchronized boolean alive(int gen) {
+        return gen >= 0 && gen == generation && offered == gen;
+    }
+
     /** A request from the page. Only these two exist; nothing names a URL. */
     static final class Msg {
         final String type, grant, code, csrf;

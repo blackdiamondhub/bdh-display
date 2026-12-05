@@ -35,6 +35,15 @@ public class WallBridgeTest {
         eq("non-hub page", b.offer(hub, "http://example.com/"), -1);
         eq("nothing current on it", b.current(g3, hub, "http://example.com/"), false);
         eq("never negative", b.current(-1, hub, "http://192.168.1.179:8000/"), false);
+        // The worker's fence: alive only while the document it was queued for is showing.
+        int g4 = b.pageStarted();
+        eq("alive before offer", b.alive(g4), false);
+        eq("offered", b.offer(hub, "http://192.168.1.179:8000/"), g4);
+        eq("alive", b.alive(g4), true);
+        eq("old generation not alive", b.alive(g2), false);
+        b.pageStarted();
+        eq("dead after the next page start", b.alive(g4), false);
+        eq("alive never negative", b.alive(-1), false);
 
         // Messages: the two requests, checked; nothing else; no destination field is ever read.
         WallBridge.Msg m = WallBridge.parse("{\"t\":\"redeem\",\"grant\":\"" + grant + "\"}");

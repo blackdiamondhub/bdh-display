@@ -51,6 +51,21 @@ final class RemoteSignin {
     }
 
     /** The WebView's cookie jar (CookieManager). */
+    /**
+     * Whether the page that asked is still the one showing (MainActivity: the
+     * document generation its port was handed out under). Checked on the worker
+     * before any request and again before a sign-in cookie is installed.
+     */
+    interface Fence {
+        boolean ok();
+    }
+
+    private static boolean gone(Fence f) {
+        return f != null && !f.ok();
+    }
+
+    static final String GONE = "page gone";
+
     interface Cookies {
         /** The Cookie header value for {@code url}, or null. */
         String get(String url);
@@ -65,6 +80,8 @@ final class RemoteSignin {
         final int status;
         final String body;
         final List<String> setCookies;
+        /** The page went while the hub answered: its cookies were not installed. */
+        boolean fenced;
 
         Reply(int status, String body, List<String> setCookies) {
             this.status = status;
@@ -201,21 +218,37 @@ final class RemoteSignin {
      * given ({@code BDHWallScreen.result}).
      */
     String redeem(String hubUrl, String grant) {
+        return redeem(hubUrl, grant, null);
+    }
+
+    /**
+     * As {@link #redeem(String, String)}, for the page behind {@code fence}: nothing
+     * is sent once that page has gone, and the signed-in cookie isn't installed if
+     * it went while the hub answered (the hub ends that sign-in at the next check-in).
+     */
+    String redeem(String hubUrl, String grant, Fence fence) {
         if (grant == null || !TOKEN.matcher(grant).matches()) return pageResult(false, null, null, "bad");
         String auth = credential(hubUrl);
         if (auth == null) return pageResult(false, null, null, "not set up");
+        if (gone(fence)) return pageResult(false, null, null, GONE);
         String o = origin(hubUrl);
         if (csrf == null || !o.equals(csrfOrigin)) {
             CheckIn c = checkIn(hubUrl);
             if (c == null || !c.ok) return pageResult(false, null, null, "check-in failed");
+            if (gone(fence)) return pageResult(false, null, null, GONE);
         }
         String body = "{\"grant\":\"" + grant + "\"}";
-        Reply r = post(o, REDEEM, body, auth, csrf);
-        if (r.status == 403) {
+        Reply r = post(o, REDEEM, body, auth, csrf, fence);
+        if (r.status == 403 && !r.fenced) {
             // The CSRF token went stale (a sign-in or out elsewhere rotated it): once more.
             CheckIn c = checkIn(hubUrl);
             if (c == null || !c.ok) return pageResult(false, null, null, "check-in failed");
-            r = post(o, REDEEM, body, auth, csrf);
+            if (gone(fence)) return pageResult(false, null, null, GONE);
+            r = post(o, REDEEM, body, auth, csrf, fence);
+        }
+        if (r.fenced) {
+            csrf = null;
+            return pageResult(false, null, null, GONE);
         }
         if (r.status == 401) {
             forget();
@@ -235,9 +268,15 @@ final class RemoteSignin {
      * Returns the JSON object the page is given ({@code BDHWallScreen.enrolled}).
      */
     String enrol(String hubUrl, String code, String pageCsrf) {
+        return enrol(hubUrl, code, pageCsrf, null);
+    }
+
+    /** As {@link #enrol(String, String, String)}; nothing is sent once the page behind {@code fence} has gone. */
+    String enrol(String hubUrl, String code, String pageCsrf, Fence fence) {
         String o = origin(hubUrl);
         if (o == null || code == null || !TOKEN.matcher(code).matches() || pageCsrf == null
                 || !CSRF.matcher(pageCsrf).matches()) return pageResult(false, null, null, "bad");
+        if (gone(fence)) return pageResult(false, null, null, GONE);
         String secret = token(random, 32);
         Reply r = post(o, ENROL, "{\"code\":\"" + code + "\",\"secret\":\"" + secret + "\",\"version\":\""
                 + version + "\"}", null, pageCsrf);
@@ -260,6 +299,11 @@ final class RemoteSignin {
      * from it are installed for that origin only. Never follows redirects.
      */
     Reply post(String origin, String path, String json, String auth, String csrfToken) {
+        return post(origin, path, json, auth, csrfToken, null);
+    }
+
+    /** As above; if the page behind {@code fence} went while the hub answered, no cookie is installed. */
+    Reply post(String origin, String path, String json, String auth, String csrfToken, Fence fence) {
         HttpURLConnection c = null;
         String url = origin + path;
         try {
@@ -286,10 +330,16 @@ final class RemoteSignin {
             for (Map.Entry<String, List<String>> e : c.getHeaderFields().entrySet()) {
                 if (e.getKey() != null && e.getKey().equalsIgnoreCase("Set-Cookie")) set.addAll(e.getValue());
             }
+            InputStream in = status >= 400 ? c.getErrorStream() : c.getInputStream();
+            String body = read(in);
+            if (gone(fence)) {
+                Reply r = new Reply(status, body, new ArrayList<>());
+                r.fenced = true;
+                return r;
+            }
             for (String v : set) cookies.set(origin + "/", v);
             if (!set.isEmpty()) cookies.flush();
-            InputStream in = status >= 400 ? c.getErrorStream() : c.getInputStream();
-            return new Reply(status, read(in), set);
+            return new Reply(status, body, set);
         } catch (Exception e) {
             return new Reply(0, "", new ArrayList<>());
         } finally {

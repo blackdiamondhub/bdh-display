@@ -200,10 +200,74 @@ public final class RemoteSigninTest {
         eq("no credential left", prefs.get(RemoteSignin.K_SECRET), null);
         eq("not enrolled after", rs.enrolledFor(url), false);
 
+        fenced(url, origin);
+
         // Hub down: no crash, a plain failure.
         RemoteSignin down = new RemoteSignin(new Prefs(), new Jar(), new SecureRandom(), "1.18");
         down.timeoutMs = 1000;
         eq("down", down.enrol("http://127.0.0.1:1/", "c".repeat(43), "p".repeat(64)), "{\"ok\":false,\"error\":\"http 0\"}");
+    }
+
+    /** Native work is fenced by the document that asked (WallBridge generation). */
+    static void fenced(String url, String origin) {
+        Prefs prefs = new Prefs();
+        Jar jar = new Jar();
+        RemoteSignin rs = new RemoteSignin(prefs, jar, new SecureRandom(), "1.18");
+        jar.byUrl.put(origin + "/", "sessionid=pre");
+        replies.put(RemoteSignin.ENROL, new Object[]{200, "{\"ok\":true,\"id\":\"scr_ABCDEFGH12\",\"name\":\"Kitchen\"}", null});
+        replies.put(RemoteSignin.CHECK_IN, new Object[]{200, "{\"ok\":true,\"csrf\":\"" + "k".repeat(64) + "\"}",
+                "sessionid=s1; HttpOnly; Path=/"});
+        replies.put(RemoteSignin.REDEEM, new Object[]{200, "{\"ok\":true,\"name\":\"Stefan\",\"reason\":\"stay\"}",
+                "sessionid=signed; HttpOnly; Path=/"});
+        String grant = "F".repeat(43);
+
+        // The page navigates after set-up is queued but before the worker runs: nothing is sent.
+        WallBridge b = new WallBridge();
+        b.pageStarted();
+        int gen = b.offer(url, url + "settings/");
+        RemoteSignin.Fence fence = () -> b.alive(gen);
+        b.pageStarted();
+        seen.clear();
+        eq("enrol fenced", rs.enrol(url, "c".repeat(43), "p".repeat(64), fence), "{\"ok\":false,\"error\":\"page gone\"}");
+        eq("enrol fenced sends nothing", seen.size(), 0);
+        eq("enrol fenced keeps nothing", prefs.m.isEmpty(), true);
+
+        // Set up from a page that stays.
+        WallBridge b2 = new WallBridge();
+        b2.pageStarted();
+        int g2 = b2.offer(url, url);
+        eq("enrol live", rs.enrol(url, "c".repeat(43), "p".repeat(64), () -> b2.alive(g2)),
+                "{\"ok\":true,\"name\":\"Kitchen\"}");
+
+        // Redemption queued, then the page navigates before the worker runs: nothing is sent.
+        int g3 = b2.offer(url, url); // already offered for this document
+        eq("one port per document", g3, -1);
+        b2.pageStarted();
+        seen.clear();
+        eq("redeem fenced", rs.redeem(url, grant, () -> b2.alive(g2)), "{\"ok\":false,\"error\":\"page gone\"}");
+        eq("redeem fenced sends nothing", seen.size(), 0);
+        eq("pre-login cookie kept", jar.byUrl.get(origin + "/"), "sessionid=pre");
+
+        // The page navigates while the hub answers: the signed-in cookie is not installed.
+        int g4 = b2.offer(url, url);
+        int[] calls = {0};
+        RemoteSignin.Fence flips = () -> {
+            if (seen.stream().anyMatch(x -> RemoteSignin.REDEEM.equals(x.path))) b2.pageStarted();
+            calls[0]++;
+            return b2.alive(g4);
+        };
+        seen.clear();
+        int installed = jar.installed.size();
+        eq("redeem fenced late", rs.redeem(url, grant, flips), "{\"ok\":false,\"error\":\"page gone\"}");
+        eq("late: redeem was sent", seen.stream().filter(x -> RemoteSignin.REDEEM.equals(x.path)).count(), 1L);
+        eq("late: no signed-in cookie", jar.installed.stream().noneMatch(c -> c[1].startsWith("sessionid=signed")), true);
+        eq("late: jar not signed in", "sessionid=signed".equals(jar.byUrl.get(origin + "/")), false);
+        eq("late: checked fence", calls[0] >= 2, true);
+
+        // Control: the same redemption from a page that stays installs the cookie.
+        int g6 = b2.offer(url, url);   // the new document's port
+        eq("redeem live", rs.redeem(url, grant, () -> b2.alive(g6)), "{\"ok\":true,\"name\":\"Stefan\",\"reason\":\"stay\"}");
+        eq("live: signed-in cookie", jar.byUrl.get(origin + "/"), "sessionid=signed");
     }
 
     static String read(InputStream in) throws java.io.IOException {
