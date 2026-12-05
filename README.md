@@ -115,6 +115,32 @@ hub when it opens the assistant's tool session, so a page the assistant shows ("
 pops up on this screen and nowhere else. Displays before 1.17 send none; the hub then only binds
 the assistant to a screen when exactly one display is connected from that address.
 
+## Remote sign-in (1.18)
+
+An admin can sign a wall screen in or out from the hub's Settings → Wall screens, and the hub can
+sign every set-up screen in for an admin stay (`RemoteSignin`).
+
+- **Set-up**: an admin signed in at the screen opens Settings → Wall screens there and taps
+  *Set up remote sign-in*. The page gets a one-use code from the hub and calls
+  `BDHDisplay.enrollScreen(code, csrf, nonce)`. The app makes a random 32-byte secret, posts it with
+  the code, the WebView's session cookie and the page's CSRF token to `/wall-screens/device/enrol/`,
+  and keeps it in the app's preferences, pinned to that hub's origin. Page script never sees it.
+  Settings → *Remove* at the hub makes the next check-in get a 401; the app forgets the secret.
+- **Check-in**: on every hub page load the app posts `/wall-screens/device/check-in/` with
+  `Authorization: BDH-Screen <id>:<secret>` and the WebView's cookie. The hub ties that session to
+  the screen and returns its CSRF token. If the session cookie changed, the page reconnects its
+  alerts socket (`BDHWallScreen.checkedIn(true)`).
+- **Sign-in**: the hub sends a one-use grant (60 s) to that page's own socket; the page calls
+  `BDHDisplay.redeemSignin(grant, nonce)`. The app posts it to `/wall-screens/device/redeem/` with the
+  credential, the WebView's own session cookie and the CSRF token, installs the rotated session
+  cookie for the hub origin only, and tells the page (`BDHWallScreen.result({ok,name,reason})`).
+- **Only the top-level hub page**: the app gives each hub page load a nonce through
+  `evaluateJavascript`, which runs in the top frame only (`BDHWallScreen.ready(nonce)`). Calls with
+  any other nonce, or while the top frame isn't on the hub's origin, are dropped, so an app iframe
+  (another origin, the app port) or another site can't use the bridge. The page never names a URL:
+  every post goes to the configured hub's origin, and the credential only to the origin it was made for.
+- Nothing logs grants, codes, secrets or cookies.
+
 ### Voice assistant conversations (1.13)
 
 The voice app (0.2+) holds a spoken conversation with the assistant after a wake on the same

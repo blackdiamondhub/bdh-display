@@ -19,6 +19,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.webkit.ConsoleMessage;
+import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.RenderProcessGoneDetail;
@@ -162,6 +163,14 @@ public class MainActivity extends Activity {
     private TextView assistantLabel, assistantCaption;
     private View assistantDot;
 
+    // ---- Remote sign-in (RemoteSignin, 1.18) ----
+    private RemoteSignin signin;
+    private HandlerThread signinThread;
+    private Handler signinH;
+    /** This page load's nonce, given only to the top-level hub page; "" between loads. */
+    private volatile String pageNonce = "";
+    private final java.security.SecureRandom random = new java.security.SecureRandom();
+
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -177,6 +186,23 @@ public class MainActivity extends Activity {
         diagThread = new HandlerThread("diag");
         diagThread.start();
         diag = new Handler(diagThread.getLooper());
+        signinThread = new HandlerThread("signin");
+        signinThread.start();
+        signinH = new Handler(signinThread.getLooper());
+        signin = new RemoteSignin(new RemoteSignin.Store() {
+            @Override public String get(String k) { return prefs.getString(k, null); }
+            @Override public void put(Map<String, String> v) {
+                SharedPreferences.Editor e = prefs.edit();
+                for (Map.Entry<String, String> x : v.entrySet()) {
+                    if (x.getValue() == null) e.remove(x.getKey()); else e.putString(x.getKey(), x.getValue());
+                }
+                e.commit();
+            }
+        }, new RemoteSignin.Cookies() {
+            @Override public String get(String url) { return CookieManager.getInstance().getCookie(url); }
+            @Override public void set(String url, String c) { CookieManager.getInstance().setCookie(url, c); }
+            @Override public void flush() { CookieManager.getInstance().flush(); }
+        }, random, versionName());
         marker = new RunMarker(new File(getFilesDir(), "run.marker"));
         checkPreviousRun();
         bump("starts");
@@ -789,6 +815,8 @@ public class MainActivity extends Activity {
         public void onPageStarted(WebView v, String url, android.graphics.Bitmap icon) {
             mainFrameError = false;
             currentUrl = url;
+            // A new page: the old one's nonce is void, the new one gets its own once loaded.
+            pageNonce = RemoteSignin.sameOrigin(hubUrl, url) ? RemoteSignin.newNonce(random) : "";
             log("page started " + url);
         }
 
@@ -798,6 +826,7 @@ public class MainActivity extends Activity {
             if (!mainFrameError) {
                 overlay.setVisibility(View.GONE);
                 retryDelayMs = 5_000;
+                wallScreenPageLoaded(v, url);
             }
         }
 
@@ -1206,6 +1235,76 @@ public class MainActivity extends Activity {
             h.post(() -> logHold(why));
             return held;
         }
+
+        /**
+         * Remote sign-in (1.18): the page hands over a grant the hub sent its own socket.
+         * Only the top-level hub page can call this (the nonce it got from {@link #wallScreenPageLoaded});
+         * an app iframe or another origin can't. The page can't say where the grant goes.
+         */
+        @JavascriptInterface
+        public void redeemSignin(String grant, String nonce) {
+            if (!RemoteSignin.nonceOk(pageNonce, nonce) || grant == null || !RemoteSignin.TOKEN.matcher(grant).matches()) {
+                DebugLog.w("signin: refused a call that isn't the hub page's");
+                return;
+            }
+            h.post(() -> {
+                final String hub = hubUrl;
+                if (!onHubPage(nonce)) { DebugLog.w("signin: refused, not the top-level hub page"); return; }
+                signinH.post(() -> {
+                    String result = signin.redeem(hub, grant);
+                    log("signin: " + (result.startsWith("{\"ok\":true") ? "signed in" : "not signed in " + result));
+                    h.post(() -> pageCall(nonce, "result", result));
+                });
+            });
+        }
+
+        /** Settings on this screen: set it up for remote sign-in (the page's one-use code and CSRF token). */
+        @JavascriptInterface
+        public void enrollScreen(String code, String csrf, String nonce) {
+            if (!RemoteSignin.nonceOk(pageNonce, nonce)) {
+                DebugLog.w("signin: refused a set-up call that isn't the hub page's");
+                return;
+            }
+            h.post(() -> {
+                final String hub = hubUrl;
+                if (!onHubPage(nonce)) { DebugLog.w("signin: set-up refused, not the top-level hub page"); return; }
+                signinH.post(() -> {
+                    String result = signin.enrol(hub, code, csrf);
+                    log("signin: set-up " + (result.startsWith("{\"ok\":true") ? "done" : "failed " + result));
+                    h.post(() -> pageCall(nonce, "enrolled", result));
+                });
+            });
+        }
+    }
+
+    // ---- Remote sign-in ------------------------------------------------------------
+
+    /** UI thread: the top frame still shows the hub page that got {@code nonce}. */
+    private boolean onHubPage(String nonce) {
+        return web != null && RemoteSignin.nonceOk(pageNonce, nonce) && RemoteSignin.sameOrigin(hubUrl, web.getUrl());
+    }
+
+    /** UI thread: calls BDHWallScreen.<fn>(json) in the page that got {@code nonce}, if it's still there. */
+    private void pageCall(String nonce, String fn, String json) {
+        if (!onHubPage(nonce)) return;
+        web.evaluateJavascript("window.BDHWallScreen&&BDHWallScreen." + fn + "(" + json + ")", null);
+    }
+
+    /** UI thread, a hub page finished loading: give it its nonce, then check in (if set up). */
+    private void wallScreenPageLoaded(WebView v, String url) {
+        final String nonce = pageNonce;
+        if (nonce.isEmpty() || v != web || !RemoteSignin.sameOrigin(hubUrl, url)) return;
+        // evaluateJavascript runs in the top frame only, so iframes never see the nonce.
+        v.evaluateJavascript("window.BDHWallScreen&&BDHWallScreen.ready('" + nonce + "')", null);
+        final String hub = hubUrl;
+        if (!signin.enrolledFor(hub)) return;
+        signinH.post(() -> {
+            RemoteSignin.CheckIn c = signin.checkIn(hub);
+            if (c == null) return;
+            if (c.forgotten) log("signin: removed at the hub, credential forgotten");
+            else if (!c.ok) DebugLog.w("signin: check-in failed");
+            if (c.ok && c.cookieChanged) h.post(() -> pageCall(nonce, "checkedIn", "true"));
+        });
     }
 
     /** Logs a hold starting or ending (not every renewal). UI thread. */
@@ -1322,6 +1421,7 @@ public class MainActivity extends Activity {
                 .put("app", "bdh-display").put("version", versionName()).put("webview", webViewVersion())
                 .put("android", android.os.Build.VERSION.RELEASE).put("model", android.os.Build.MODEL)
                 .put("ip", localIp()).put("hub", hubUrl).put("url", currentUrl)
+                .put("remote_signin", signin != null && signin.enrolledFor(hubUrl))
                 .put("uptime_s", up).put("crashes", crashes).put("hangs", hangs)
                 .put("load_errors", loadErrors).put("recycles", recycles)
                 .put("main_frame_error", mainFrameError)
@@ -1740,6 +1840,7 @@ public class MainActivity extends Activity {
             marker.clear();
         }
         diagThread.quitSafely();
+        signinThread.quitSafely();
         super.onDestroy();
     }
 }

@@ -1,0 +1,230 @@
+package com.blackdiamondlodge.display;
+
+import com.sun.net.httpserver.HttpServer;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/** Plain-JVM tests (no JUnit); run by build.sh. Exits non-zero on the first failure. */
+public final class RemoteSigninTest {
+    private static int passed;
+
+    /** One request the fake hub saw. */
+    static final class Seen {
+        String path, auth, cookie, csrf, referer, body;
+    }
+
+    static final List<Seen> seen = new ArrayList<>();
+    static final Map<String, Object[]> replies = new HashMap<>(); // path -> {status, body, set-cookie or null}
+
+    static final class Prefs implements RemoteSignin.Store {
+        final Map<String, String> m = new HashMap<>();
+        public String get(String k) { return m.get(k); }
+        public void put(Map<String, String> v) {
+            for (Map.Entry<String, String> e : v.entrySet()) {
+                if (e.getValue() == null) m.remove(e.getKey()); else m.put(e.getKey(), e.getValue());
+            }
+        }
+    }
+
+    static final class Jar implements RemoteSignin.Cookies {
+        final Map<String, String> byUrl = new HashMap<>();
+        final List<String[]> installed = new ArrayList<>();
+        int flushes;
+        public String get(String url) { return byUrl.get(url); }
+        public void set(String url, String setCookie) {
+            installed.add(new String[]{url, setCookie});
+            byUrl.put(url, setCookie.split(";", 2)[0]);
+        }
+        public void flush() { flushes++; }
+    }
+
+    public static void main(String[] args) throws Exception {
+        pure();
+
+        HttpServer hub = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        hub.createContext("/", ex -> {
+            Seen s = new Seen();
+            s.path = ex.getRequestURI().getPath();
+            s.auth = ex.getRequestHeaders().getFirst("Authorization");
+            s.cookie = ex.getRequestHeaders().getFirst("Cookie");
+            s.csrf = ex.getRequestHeaders().getFirst("X-CSRFToken");
+            s.referer = ex.getRequestHeaders().getFirst("Referer");
+            s.body = read(ex.getRequestBody());
+            synchronized (seen) { seen.add(s); }
+            Object[] r = replies.getOrDefault(s.path, new Object[]{404, "{}", null});
+            if (r[2] != null) ex.getResponseHeaders().add("Set-Cookie", (String) r[2]);
+            byte[] out = ((String) r[1]).getBytes(StandardCharsets.UTF_8);
+            ex.sendResponseHeaders((Integer) r[0], out.length);
+            ex.getResponseBody().write(out);
+            ex.close();
+        });
+        hub.start();
+        String url = "http://127.0.0.1:" + hub.getAddress().getPort() + "/";
+        String origin = RemoteSignin.origin(url);
+        try {
+            flows(url, origin);
+        } finally {
+            hub.stop(0);
+        }
+        System.out.println("RemoteSigninTest: " + passed + " passed");
+    }
+
+    static void pure() {
+        eq("origin", RemoteSignin.origin("http://192.168.10.216:8000/apps/x/?a=1"), "http://192.168.10.216:8000");
+        eq("origin default port", RemoteSignin.origin("HTTPS://Hub.Local:443/x"), "https://hub.local");
+        eq("origin no file", RemoteSignin.origin("file:///sdcard/x.html"), null);
+        eq("origin no js", RemoteSignin.origin("javascript:alert(1)"), null);
+        eq("origin no userinfo", RemoteSignin.origin("http://evil@192.168.10.216:8000/"), null);
+        eq("origin null", RemoteSignin.origin(null), null);
+        eq("same", RemoteSignin.sameOrigin("http://h:8000/", "http://h:8000/settings/"), true);
+        // The app port (an app's iframe) is another origin.
+        eq("app port", RemoteSignin.sameOrigin("http://h:8000/", "http://h:9100/cameras/"), false);
+        eq("scheme", RemoteSignin.sameOrigin("http://h:8000/", "https://h:8000/"), false);
+        eq("host", RemoteSignin.sameOrigin("http://h:8000/", "http://h.evil:8000/"), false);
+        eq("bad never same", RemoteSignin.sameOrigin("about:blank", "about:blank"), false);
+
+        SecureRandom r = new SecureRandom();
+        String n = RemoteSignin.newNonce(r);
+        eq("nonce shape", RemoteSignin.NONCE.matcher(n).matches(), true);
+        eq("nonce ok", RemoteSignin.nonceOk(n, n), true);
+        eq("nonce other", RemoteSignin.nonceOk(n, RemoteSignin.newNonce(r)), false);
+        eq("nonce none yet", RemoteSignin.nonceOk(null, n), false);
+        eq("nonce null", RemoteSignin.nonceOk(n, null), false);
+        eq("nonce prefix", RemoteSignin.nonceOk(n, n.substring(0, 16)), false);
+        eq("secret shape", RemoteSignin.SECRET.matcher(RemoteSignin.token(r, 32)).matches(), true);
+        eq("secrets differ", RemoteSignin.token(r, 32).equals(RemoteSignin.token(r, 32)), false);
+
+        eq("json string", RemoteSignin.jsonString("{\"ok\":true,\"name\":\"Ren\\u00e9e \\\"R\\\"\"}", "name"),
+                "Ren\\u00e9e \\\"R\\\"");
+        eq("json missing", RemoteSignin.jsonString("{\"ok\":true}", "name"), null);
+        eq("json true", RemoteSignin.jsonTrue("{\"ok\": true}", "ok"), true);
+        eq("json false", RemoteSignin.jsonTrue("{\"ok\":false,\"x\":\"\\\"ok\\\":true\"}", "ok"), false);
+        // The page gets a result built from known fields: nothing the hub sends runs as script.
+        eq("page result", RemoteSignin.pageResult(true, "Stefan", "stay", null),
+                "{\"ok\":true,\"name\":\"Stefan\",\"reason\":\"stay\"}");
+        eq("page result cleans", RemoteSignin.pageResult(false, null, "</script>", "x');alert(1)//"),
+                "{\"ok\":false,\"error\":\"xalert1\"}");
+    }
+
+    static void flows(String url, String origin) {
+        Prefs prefs = new Prefs();
+        Jar jar = new Jar();
+        RemoteSignin rs = new RemoteSignin(prefs, jar, new SecureRandom(), "1.18");
+        jar.byUrl.put(origin + "/", "sessionid=pre");
+
+        // Not set up: no check-in, no redemption, nothing sent.
+        eq("not enrolled", rs.enrolledFor(url), false);
+        eq("no check-in", rs.checkIn(url), null);
+        eq("no redeem", rs.redeem(url, "g".repeat(43)), "{\"ok\":false,\"error\":\"not set up\"}");
+        eq("nothing sent", seen.size(), 0);
+
+        // Set up: the code from Settings and the page's CSRF token; the secret is made here.
+        replies.put(RemoteSignin.ENROL, new Object[]{200, "{\"ok\":true,\"id\":\"scr_ABCDEFGH12\",\"name\":\"Kitchen\"}", null});
+        String page = rs.enrol(url, "c".repeat(43), "p".repeat(64));
+        eq("enrolled result", page, "{\"ok\":true,\"name\":\"Kitchen\"}");
+        Seen e = seen.get(0);
+        eq("enrol path", e.path, RemoteSignin.ENROL);
+        eq("enrol no auth", e.auth, null);
+        eq("enrol cookie", e.cookie, "sessionid=pre");
+        eq("enrol csrf", e.csrf, "p".repeat(64));
+        eq("enrol referer", e.referer, origin + "/");
+        String secret = prefs.get(RemoteSignin.K_SECRET);
+        eq("secret kept", secret != null && RemoteSignin.SECRET.matcher(secret).matches(), true);
+        eq("secret posted", e.body.contains("\"secret\":\"" + secret + "\""), true);
+        eq("secret not in page result", page.contains(secret), false);
+        eq("origin pinned", prefs.get(RemoteSignin.K_ORIGIN), origin);
+        eq("enrolled", rs.enrolledFor(url), true);
+        // The credential is for this hub only: another origin gets nothing.
+        eq("other hub", rs.enrolledFor("http://10.0.0.9:8000/"), false);
+        eq("other port", rs.enrolledFor(origin.replaceAll(":\\d+$", ":9100") + "/"), false);
+        eq("other hub no check-in", rs.checkIn("http://10.0.0.9:8000/"), null);
+
+        // A failed set-up keeps nothing.
+        Prefs p2 = new Prefs();
+        RemoteSignin rs2 = new RemoteSignin(p2, new Jar(), new SecureRandom(), "1.18");
+        replies.put(RemoteSignin.ENROL, new Object[]{409, "{\"ok\":false,\"error\":\"expired\"}", null});
+        eq("enrol refused", rs2.enrol(url, "c".repeat(43), "p".repeat(64)), "{\"ok\":false,\"error\":\"expired\"}");
+        eq("nothing kept", p2.m.isEmpty(), true);
+        eq("enrol bad code", rs2.enrol(url, "short", "p".repeat(64)), "{\"ok\":false,\"error\":\"bad\"}");
+
+        // Check-in: credential + the WebView's cookie; the session cookie the hub sets is installed.
+        seen.clear();
+        replies.put(RemoteSignin.CHECK_IN, new Object[]{200, "{\"ok\":true,\"name\":\"Kitchen\",\"csrf\":\"" + "k".repeat(64) + "\"}",
+                "sessionid=s1; HttpOnly; Path=/; SameSite=Lax"});
+        RemoteSignin.CheckIn ci = rs.checkIn(url);
+        eq("check-in ok", ci.ok, true);
+        eq("cookie changed", ci.cookieChanged, true);
+        eq("check-in auth", seen.get(0).auth, "BDH-Screen scr_ABCDEFGH12:" + secret);
+        eq("check-in cookie", seen.get(0).cookie, "sessionid=pre");
+        eq("cookie for hub origin only", jar.installed.get(jar.installed.size() - 1)[0], origin + "/");
+        eq("flushed", jar.flushes > 0, true);
+        replies.put(RemoteSignin.CHECK_IN, new Object[]{200, "{\"ok\":true,\"csrf\":\"" + "k".repeat(64) + "\"}", null});
+        eq("cookie unchanged", rs.checkIn(url).cookieChanged, false);
+
+        // Redeem: credential + this WebView's session + CSRF; the rotated cookie is installed.
+        seen.clear();
+        replies.put(RemoteSignin.REDEEM, new Object[]{200, "{\"ok\":true,\"name\":\"Stefan\",\"reason\":\"manual\"}",
+                "sessionid=s2; HttpOnly; Path=/; SameSite=Lax"});
+        String grant = "G".repeat(43);
+        eq("redeemed", rs.redeem(url, grant), "{\"ok\":true,\"name\":\"Stefan\",\"reason\":\"manual\"}");
+        Seen rd = seen.get(0);
+        eq("redeem path", rd.path, RemoteSignin.REDEEM);
+        eq("redeem auth", rd.auth, "BDH-Screen scr_ABCDEFGH12:" + secret);
+        eq("redeem session", rd.cookie, "sessionid=s1");
+        eq("redeem csrf", rd.csrf, "k".repeat(64));
+        eq("redeem body", rd.body, "{\"grant\":\"" + grant + "\"}");
+        eq("rotated cookie installed", jar.byUrl.get(origin + "/"), "sessionid=s2");
+
+        // A malformed grant from the page is never posted.
+        seen.clear();
+        eq("bad grant", rs.redeem(url, "x\";alert(1)//aaaaaaaaaaaaaaaaaaaaa"), "{\"ok\":false,\"error\":\"bad\"}");
+        eq("bad grant not sent", seen.size(), 0);
+
+        // After a sign-in the CSRF token is stale: the next redemption checks in first.
+        seen.clear();
+        replies.put(RemoteSignin.REDEEM, new Object[]{409, "{\"ok\":false,\"error\":\"redeemed\"}", null});
+        eq("refused", rs.redeem(url, grant), "{\"ok\":false,\"error\":\"redeemed\"}");
+        eq("checked in first", seen.get(0).path, RemoteSignin.CHECK_IN);
+
+        // A stale CSRF token (403): check in again and retry once.
+        seen.clear();
+        replies.put(RemoteSignin.REDEEM, new Object[]{403, "<html>CSRF</html>", null});
+        eq("403 twice", rs.redeem(url, grant), "{\"ok\":false,\"error\":\"http 403\"}");
+        eq("403 retried once", seen.size(), 3); // redeem 403 -> check-in -> redeem 403: done
+
+        // Removed at the hub: 401 forgets the credential.
+        replies.put(RemoteSignin.CHECK_IN, new Object[]{401, "{\"ok\":false,\"error\":\"unknown screen\"}", null});
+        RemoteSignin.CheckIn gone = rs.checkIn(url);
+        eq("forgotten", gone.forgotten, true);
+        eq("no credential left", prefs.get(RemoteSignin.K_SECRET), null);
+        eq("not enrolled after", rs.enrolledFor(url), false);
+
+        // Hub down: no crash, a plain failure.
+        RemoteSignin down = new RemoteSignin(new Prefs(), new Jar(), new SecureRandom(), "1.18");
+        down.timeoutMs = 1000;
+        eq("down", down.enrol("http://127.0.0.1:1/", "c".repeat(43), "p".repeat(64)), "{\"ok\":false,\"error\":\"http 0\"}");
+    }
+
+    static String read(InputStream in) throws java.io.IOException {
+        ByteArrayOutputStream b = new ByteArrayOutputStream();
+        byte[] buf = new byte[1024];
+        for (int n; (n = in.read(buf)) > 0; ) b.write(buf, 0, n);
+        return new String(b.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    private static void eq(String what, Object got, Object want) {
+        if (got == null ? want != null : !got.equals(want)) {
+            System.err.println("FAIL " + what + ": got " + got + ", want " + want);
+            System.exit(1);
+        }
+        passed++;
+    }
+}
