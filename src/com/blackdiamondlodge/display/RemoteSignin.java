@@ -182,11 +182,19 @@ final class RemoteSignin {
     /** Result of a check-in: whether it worked and whether the session cookie changed. */
     static final class CheckIn {
         final boolean ok, cookieChanged, forgotten;
+        /** The page went first: nothing was installed, kept or forgotten. */
+        boolean fenced;
 
         CheckIn(boolean ok, boolean cookieChanged, boolean forgotten) {
             this.ok = ok;
             this.cookieChanged = cookieChanged;
             this.forgotten = forgotten;
+        }
+
+        static CheckIn gone() {
+            CheckIn c = new CheckIn(false, false, false);
+            c.fenced = true;
+            return c;
         }
     }
 
@@ -196,11 +204,23 @@ final class RemoteSignin {
      * hub: the credential is forgotten. Null if the screen isn't set up for this hub.
      */
     CheckIn checkIn(String hubUrl) {
+        return checkIn(hubUrl, null);
+    }
+
+    /**
+     * As {@link #checkIn(String)}, for the page behind {@code fence}: if that page
+     * has gone (before the call or while the hub answered), no cookie is installed,
+     * the CSRF token isn't kept and the credential isn't forgotten; the next page's
+     * own check-in does that work.
+     */
+    CheckIn checkIn(String hubUrl, Fence fence) {
         String auth = credential(hubUrl);
         if (auth == null) return null;
+        if (gone(fence)) return CheckIn.gone();
         String o = origin(hubUrl);
         String before = cookies.get(o + "/");
-        Reply r = post(o, CHECK_IN, "{\"version\":\"" + version + "\"}", auth, null);
+        Reply r = post(o, CHECK_IN, "{\"version\":\"" + version + "\"}", auth, null, fence);
+        if (r.fenced) return CheckIn.gone();
         if (r.status == 401) {
             forget();
             return new CheckIn(false, false, true);
@@ -233,7 +253,8 @@ final class RemoteSignin {
         if (gone(fence)) return pageResult(false, null, null, GONE);
         String o = origin(hubUrl);
         if (csrf == null || !o.equals(csrfOrigin)) {
-            CheckIn c = checkIn(hubUrl);
+            CheckIn c = checkIn(hubUrl, fence);
+            if (c != null && c.fenced) return pageResult(false, null, null, GONE);
             if (c == null || !c.ok) return pageResult(false, null, null, "check-in failed");
             if (gone(fence)) return pageResult(false, null, null, GONE);
         }
@@ -241,7 +262,8 @@ final class RemoteSignin {
         Reply r = post(o, REDEEM, body, auth, csrf, fence);
         if (r.status == 403 && !r.fenced) {
             // The CSRF token went stale (a sign-in or out elsewhere rotated it): once more.
-            CheckIn c = checkIn(hubUrl);
+            CheckIn c = checkIn(hubUrl, fence);
+            if (c != null && c.fenced) return pageResult(false, null, null, GONE);
             if (c == null || !c.ok) return pageResult(false, null, null, "check-in failed");
             if (gone(fence)) return pageResult(false, null, null, GONE);
             r = post(o, REDEEM, body, auth, csrf, fence);
@@ -271,7 +293,12 @@ final class RemoteSignin {
         return enrol(hubUrl, code, pageCsrf, null);
     }
 
-    /** As {@link #enrol(String, String, String)}; nothing is sent once the page behind {@code fence} has gone. */
+    /**
+     * As {@link #enrol(String, String, String)}, for the page behind {@code fence}:
+     * nothing is sent once that page has gone, and if it went while the hub answered,
+     * no cookie is installed and the credential isn't kept (the hub's entry for it
+     * can't check in; Remove it in Settings and set the screen up again).
+     */
     String enrol(String hubUrl, String code, String pageCsrf, Fence fence) {
         String o = origin(hubUrl);
         if (o == null || code == null || !TOKEN.matcher(code).matches() || pageCsrf == null
@@ -279,7 +306,8 @@ final class RemoteSignin {
         if (gone(fence)) return pageResult(false, null, null, GONE);
         String secret = token(random, 32);
         Reply r = post(o, ENROL, "{\"code\":\"" + code + "\",\"secret\":\"" + secret + "\",\"version\":\""
-                + version + "\"}", null, pageCsrf);
+                + version + "\"}", null, pageCsrf, fence);
+        if (r.fenced) return pageResult(false, null, null, GONE);
         String id = r.status == 200 && jsonTrue(r.body, "ok") ? jsonString(r.body, "id") : null;
         if (id == null || !ID.matcher(id).matches()) {
             String err = jsonString(r.body, "error");

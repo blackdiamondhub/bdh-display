@@ -1284,8 +1284,8 @@ public class MainActivity extends Activity {
         toPage(gen, mine, WallBridge.hello(enrolled));
         if (!enrolled) return;
         signinH.post(() -> {
-            RemoteSignin.CheckIn c = signin.checkIn(hub);
-            if (c == null) return;
+            RemoteSignin.CheckIn c = signin.checkIn(hub, () -> wallBridge.alive(gen));
+            if (c == null || c.fenced) return;
             if (c.forgotten) log("signin: removed at the hub, credential forgotten");
             else if (!c.ok) DebugLog.w("signin: check-in failed");
             if (c.ok && c.cookieChanged) h.post(() -> toPage(gen, mine, WallBridge.CHECKED_IN));

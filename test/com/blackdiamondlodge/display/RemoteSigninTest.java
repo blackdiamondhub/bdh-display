@@ -268,6 +268,112 @@ public final class RemoteSigninTest {
         int g6 = b2.offer(url, url);   // the new document's port
         eq("redeem live", rs.redeem(url, grant, () -> b2.alive(g6)), "{\"ok\":true,\"name\":\"Stefan\",\"reason\":\"stay\"}");
         eq("live: signed-in cookie", jar.byUrl.get(origin + "/"), "sessionid=signed");
+
+        inFlight(url, origin);
+    }
+
+    /** A fence that flips (the page navigates) once the hub has seen {@code n} requests to {@code path}. */
+    static RemoteSignin.Fence navigatesAfter(WallBridge b, int gen, String path, int n) {
+        return () -> {
+            long got;
+            synchronized (seen) { got = seen.stream().filter(x -> path.equals(x.path)).count(); }
+            if (got >= n) b.pageStarted();
+            return b.alive(gen);
+        };
+    }
+
+    static long sent(String path) {
+        synchronized (seen) { return seen.stream().filter(x -> path.equals(x.path)).count(); }
+    }
+
+    /** The page navigates while a set-up or check-in is with the hub: no cookie or credential side effect. */
+    static void inFlight(String url, String origin) {
+        String gone = "{\"ok\":false,\"error\":\"page gone\"}";
+        String grant = "F".repeat(43);
+
+        // Set-up: the hub answers ok (with a cookie) after the page has gone.
+        Prefs p1 = new Prefs();
+        Jar j1 = new Jar();
+        RemoteSignin r1 = new RemoteSignin(p1, j1, new SecureRandom(), "1.18");
+        replies.put(RemoteSignin.ENROL, new Object[]{200, "{\"ok\":true,\"id\":\"scr_ABCDEFGH12\",\"name\":\"Kitchen\"}",
+                "csrftoken=rot; Path=/"});
+        WallBridge b1 = new WallBridge();
+        b1.pageStarted();
+        int g1 = b1.offer(url, url + "settings/");
+        seen.clear();
+        eq("enrol in flight", r1.enrol(url, "c".repeat(43), "p".repeat(64), navigatesAfter(b1, g1, RemoteSignin.ENROL, 1)), gone);
+        eq("enrol in flight: was sent", sent(RemoteSignin.ENROL), 1L);
+        eq("enrol in flight: no credential kept", p1.m.isEmpty(), true);
+        eq("enrol in flight: not set up", r1.enrolledFor(url), false);
+        eq("enrol in flight: no cookie installed", j1.installed.isEmpty(), true);
+        // Control: the same set-up from a page that stays keeps the credential and the cookie.
+        int g1b = b1.offer(url, url + "settings/");
+        eq("enrol stays", r1.enrol(url, "c".repeat(43), "p".repeat(64), () -> b1.alive(g1b)),
+                "{\"ok\":true,\"name\":\"Kitchen\"}");
+        eq("enrol stays: credential kept", r1.enrolledFor(url), true);
+        eq("enrol stays: cookie installed", j1.byUrl.get(origin + "/"), "csrftoken=rot");
+        replies.put(RemoteSignin.ENROL, new Object[]{200, "{\"ok\":true,\"id\":\"scr_ABCDEFGH12\",\"name\":\"Kitchen\"}", null});
+
+        // Redemption's first check-in: the page goes while the hub answers it.
+        Prefs p2 = new Prefs();
+        Jar j2 = new Jar();
+        RemoteSignin r2 = new RemoteSignin(p2, j2, new SecureRandom(), "1.18");
+        r2.enrol(url, "c".repeat(43), "p".repeat(64));   // no CSRF token yet: redeem checks in first
+        j2.byUrl.put(origin + "/", "sessionid=pre");
+        replies.put(RemoteSignin.CHECK_IN, new Object[]{200, "{\"ok\":true,\"csrf\":\"" + "k".repeat(64) + "\"}",
+                "sessionid=c1; HttpOnly; Path=/"});
+        replies.put(RemoteSignin.REDEEM, new Object[]{200, "{\"ok\":true,\"name\":\"Stefan\",\"reason\":\"stay\"}",
+                "sessionid=signed; HttpOnly; Path=/"});
+        WallBridge b2 = new WallBridge();
+        b2.pageStarted();
+        int g2 = b2.offer(url, url);
+        seen.clear();
+        int before = j2.installed.size();
+        eq("check-in in flight", r2.redeem(url, grant, navigatesAfter(b2, g2, RemoteSignin.CHECK_IN, 1)), gone);
+        eq("check-in in flight: was sent", sent(RemoteSignin.CHECK_IN), 1L);
+        eq("check-in in flight: no redeem", sent(RemoteSignin.REDEEM), 0L);
+        eq("check-in in flight: no cookie installed", j2.installed.size(), before);
+        eq("check-in in flight: jar unchanged", j2.byUrl.get(origin + "/"), "sessionid=pre");
+        eq("check-in in flight: credential kept", r2.enrolledFor(url), true);
+        // Its CSRF token wasn't kept either: the next page's redemption checks in again.
+        int g2b = b2.offer(url, url);
+        seen.clear();
+        eq("next page redeems", r2.redeem(url, grant, () -> b2.alive(g2b)), "{\"ok\":true,\"name\":\"Stefan\",\"reason\":\"stay\"}");
+        eq("next page checked in first", sent(RemoteSignin.CHECK_IN), 1L);
+        eq("next page signed in", j2.byUrl.get(origin + "/"), "sessionid=signed");
+
+        // Redemption's retry check-in (after a 403): the page goes while the hub answers it.
+        r2.checkIn(url);                                   // a CSRF token in hand: redeem posts first
+        replies.put(RemoteSignin.REDEEM, new Object[]{403, "{\"ok\":false,\"error\":\"csrf\"}", null});
+        replies.put(RemoteSignin.CHECK_IN, new Object[]{200, "{\"ok\":true,\"csrf\":\"" + "m".repeat(64) + "\"}",
+                "sessionid=c2; HttpOnly; Path=/"});
+        b2.pageStarted();
+        int g3 = b2.offer(url, url);
+        eq("retry: fresh document", g3 >= 0, true);
+        seen.clear();
+        before = j2.installed.size();
+        eq("retry check-in in flight", r2.redeem(url, grant, navigatesAfter(b2, g3, RemoteSignin.CHECK_IN, 1)), gone);
+        eq("retry: one redeem, one check-in", sent(RemoteSignin.REDEEM) + "/" + sent(RemoteSignin.CHECK_IN), "1/1");
+        eq("retry: no cookie installed", j2.installed.size(), before);
+        eq("retry: no c2 cookie", "sessionid=c2".equals(j2.byUrl.get(origin + "/")), false);
+
+        // The page-load check-in: a 401 that arrives after the page went doesn't forget the credential...
+        replies.put(RemoteSignin.CHECK_IN, new Object[]{401, "{\"ok\":false}", null});
+        int g4 = b2.offer(url, url);
+        seen.clear();
+        RemoteSignin.CheckIn c4 = r2.checkIn(url, navigatesAfter(b2, g4, RemoteSignin.CHECK_IN, 1));
+        eq("load check-in in flight", c4.fenced + "/" + c4.forgotten, "true/false");
+        eq("load check-in in flight: credential kept", r2.enrolledFor(url), true);
+        // ...and the next page's own check-in does.
+        int g5 = b2.offer(url, url);
+        RemoteSignin.CheckIn c5 = r2.checkIn(url, () -> b2.alive(g5));
+        eq("next load check-in forgets", c5.forgotten, true);
+        eq("next load: not set up", r2.enrolledFor(url), false);
+
+        replies.put(RemoteSignin.CHECK_IN, new Object[]{200, "{\"ok\":true,\"csrf\":\"" + "k".repeat(64) + "\"}",
+                "sessionid=s1; HttpOnly; Path=/"});
+        replies.put(RemoteSignin.REDEEM, new Object[]{200, "{\"ok\":true,\"name\":\"Stefan\",\"reason\":\"stay\"}",
+                "sessionid=signed; HttpOnly; Path=/"});
     }
 
     static String read(InputStream in) throws java.io.IOException {
