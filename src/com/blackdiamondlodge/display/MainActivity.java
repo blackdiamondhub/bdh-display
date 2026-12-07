@@ -201,6 +201,8 @@ public class MainActivity extends Activity {
     /** Static: one per process (an activity recreate() must not grant another stall). */
     private static final DebugStall debugStall = new DebugStall();
     private volatile int lastLogLines;
+    /** Lines of the last render read that didn't parse (a format we don't understand). */
+    private volatile int lastLogParseFail;
     private volatile long faultsSeen;
     private volatile String lastFaultKinds = "";
     /** Fault lines found too late to act on (backlog, or logged while the screen wasn't eligible). */
@@ -479,6 +481,10 @@ public class MainActivity extends Activity {
         }
         lastLogOk = FaultScanner.logOk(rd, b);
         lastLogLines = b.lines;
+        lastLogParseFail = b.parseFail;
+        if (b.parseFail > 0 && b.parsed == 0) {
+            DebugLog.w("render: logcat returned " + b.parseFail + " line(s), none parsed");
+        }
         if (b.faults > 0) {
             faultsSeen += b.faults;
             lastFaultKinds = String.join(",", b.kinds);
@@ -533,6 +539,7 @@ public class MainActivity extends Activity {
                 .put("frame_age_s", frame < 0 ? JSONObject.NULL : (now - frame) / 1000)
                 .put("log_ok", lastLogOk)
                 .put("log_lines", lastLogLines)
+                .put("log_parse_fail", lastLogParseFail)
                 .put("faults_seen", faultsSeen)
                 .put("last_fault_kinds", lastFaultKinds)
                 .put("fault_inherited", faultInherited)
