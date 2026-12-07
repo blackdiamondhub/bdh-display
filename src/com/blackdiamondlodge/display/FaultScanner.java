@@ -13,13 +13,14 @@ import java.util.regex.Pattern;
 
 /**
  * Finds the graphics-driver fault lines in this app's own logcat (no READ_LOGS: an app sees only its
- * own uid). Input is {@code logcat -d -v threadtime -v epoch -v uid}, which Android 9 prints as
- * {@code          1796600000.884 10045  8968  9038 W Adreno-GSL: <gsl_ldd_control:548>: ioctl ... errno 71}
- * (no ':' after the uid in threadtime). Tests build their lines with a port of the AOSP formatter
- * ({@code test/.../AospLogcat.java}), never a hand-written guess.
+ * own uid). Input is {@code logcat -d -v threadtime -v epoch -v uid}, which Android 9 prints for an
+ * ordinary (unprivileged) app with a blank uid column:
+ * {@code          1796600000.884        8968  9038 W Adreno-GSL: <gsl_ldd_control:548>: ioctl ... errno 71}
+ * (a privileged reader would see the uid there, with no ':' after it in threadtime). Tests build their
+ * lines with a port of the AOSP formatter ({@code test/.../AospLogcat.java}), never a hand-written guess.
  *
  * <p>Provenance: a line counts only if its tag is on the allowlist below at that priority or higher,
- * its pid is the one being scanned (and its uid ours), and its text matches that tag's kind pattern.
+ * its pid is the one being scanned (and its uid, when printed, ours), and its text matches that tag's kind pattern.
  * Tags written by the page or by this app ({@code chromium}, {@code cr_*}, {@code Console},
  * {@code BDHDisplay}, ...) never count, whatever they say: page script must not be able to fake or
  * hide a fault. A tombstone ({@code DEBUG} F, written by crash_dump for our uid) counts only when its
@@ -45,16 +46,28 @@ final class FaultScanner {
     static final int SAME_MS_KEEP = 4096;
 
     /**
-     * epoch "sec.mmm", uid (number, or a passwd name of at most 5 characters), pid, tid, priority, tag,
-     * message. With {@code -v threadtime} Android's liblog (pie logprint.c, FORMAT_THREADTIME) replaces
-     * the ':' after the uid with a space; other formats keep it. Both are accepted.
+     * epoch "sec.mmm", an optional uid (number, or a passwd name of at most 5 characters), pid, tid,
+     * priority, tag, message. With {@code -v threadtime} Android's liblog (pie logprint.c,
+     * FORMAT_THREADTIME) replaces the ':' after the uid with a space; other formats keep it. Both are
+     * accepted.
+     *
+     * <p>The uid column is blank for an ordinary app: logd sends the uid only to privileged readers
+     * (root, system, the log group; pie LogBufferElement.cpp, {@code hdr_size = privileged ? v4 : v3}),
+     * liblog then sets it to -1 and {@code -v uid} prints six spaces. logd also gives an unprivileged
+     * reader only its own uid's lines (LogBuffer.cpp {@code !privileged && getUid() != uid}). So a blank
+     * uid is accepted as ours (no extra filter); a uid that is printed and isn't ours is rejected.
      */
     static final Pattern LINE = Pattern.compile(
-            "^\\s*(\\d{9,11})\\.(\\d{3})\\s+(\\S+?)(?::\\s*|\\s+)(\\d+)\\s+(\\d+)\\s+([VDIWEF])\\s(.*?)\\s*: (.*)$");
+            "^\\s*(\\d{9,11})\\.(\\d{3})\\s+(?:(\\S+?)(?::\\s*|\\s+))?(\\d+)\\s+(\\d+)\\s+([VDIWEF])\\s(.*?)\\s*: (.*)$");
+    /** {@link Line#uid} when the uid column was blank (an unprivileged reader). */
+    static final int UID_BLANK = -1;
 
-    /** Whether the log read works: it completed and this pid's probe line was found and parsed. */
+    /**
+     * Whether the log read works: it completed, at least one line parsed and this pid's probe line was
+     * found. A read that returned lines of which none parsed is never ok, whatever else it says.
+     */
     static boolean logOk(LogReader.Result rd, Batch b) {
-        return rd != null && rd.ok() && b != null && b.probeSeen;
+        return rd != null && rd.ok() && b != null && b.parsed > 0 && b.probeSeen;
     }
 
     /**
@@ -120,6 +133,8 @@ final class FaultScanner {
         int unread;
         /** Whether {@code probe} was among the scanned pid's lines (proves the read works). */
         boolean probeSeen;
+        /** Log lines in the read that parsed / didn't parse (logcat's "--------- beginning of" dividers and blank lines excluded). */
+        int parsed, parseFail;
     }
 
     private final int uid;
@@ -169,7 +184,7 @@ final class FaultScanner {
         if (raw == null) return null;
         Matcher m = LINE.matcher(raw);
         if (!m.matches()) return null;
-        Integer u = uidOf(m.group(3));
+        Integer u = m.group(3) == null ? Integer.valueOf(UID_BLANK) : uidOf(m.group(3));
         if (u == null) return null;
         Line l = new Line();
         l.ms = Long.parseLong(m.group(1)) * 1000 + Long.parseLong(m.group(2));
@@ -203,8 +218,14 @@ final class FaultScanner {
     Batch scan(List<String> raw, int pid, String probe, long actionableFromMs) {
         Batch b = new Batch();
         for (String r : raw) {
+            if (r == null || r.trim().isEmpty() || r.startsWith("--------- ")) continue;
             Line l = parse(r);
-            if (l == null || l.uid != uid) continue;
+            if (l == null) {
+                b.parseFail++;
+                continue;
+            }
+            b.parsed++;
+            if (!ours(l)) continue;
             if (probe != null && l.pid == pid && l.msg.endsWith(probe)) b.probeSeen = true;
             if (!fresh(l)) continue;
             String kind = kind(l, pid);
@@ -218,6 +239,11 @@ final class FaultScanner {
             }
         }
         return b;
+    }
+
+    /** A blank uid (logd already limited the read to our uid) or our own printed uid. */
+    private boolean ours(Line l) {
+        return l.uid == UID_BLANK || l.uid == uid;
     }
 
     /** True the first time a line is seen; moves the high-water mark. */

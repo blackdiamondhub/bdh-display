@@ -10,6 +10,8 @@ import java.util.List;
 public final class FaultScannerTest {
     private static int passed;
     static final int UID = 10045;
+    /** Which reader the fixtures are printed for; main() runs every section in both. */
+    static AospLogcat.Reader mode = AospLogcat.DEFAULT;
 
     /**
      * A plain threadtime line ("12-06 12:10:24.884  8968  9038 W Tag: msg", as captured on the screen)
@@ -28,7 +30,7 @@ public final class FaultScannerTest {
                 Integer.parseInt(hms[1]), Integer.parseInt(hms[2])).toEpochSecond(ZoneOffset.ofHours(-8));
         int cut = p[5].indexOf(": ");
         String tag = p[5].substring(0, cut).trim(), msg = p[5].substring(cut + 2);
-        return AospLogcat.threadtimeEpochUid(s * 1000 + Integer.parseInt(hms[3]), uid, Integer.parseInt(p[2]),
+        return AospLogcat.threadtimeEpochUid(mode, s * 1000 + Integer.parseInt(hms[3]), uid, Integer.parseInt(p[2]),
                 Integer.parseInt(p[3]), p[4].charAt(0), tag, msg);
     }
 
@@ -53,17 +55,47 @@ public final class FaultScannerTest {
     static final String PIPE = "12-06 14:02:17.287  8968  8065 E OpenGLRenderer: Display event receiver pipe was closed or an error occurred.  events=0x9";
 
     public static void main(String[] args) {
+        fixtureFormat();
         format();
-        parsing();
-        kinds();
-        provenance();
-        rereads();
-        burst();
-        age();
-        generationRace();
-        tombstones();
-        replay();
+        parseFailures();
+        // Every section in the format the screen produces (the default) and in the privileged one.
+        for (AospLogcat.Reader m : new AospLogcat.Reader[]{AospLogcat.DEFAULT, AospLogcat.Reader.PRIVILEGED}) {
+            mode = m;
+            int before = passed;
+            parsing();
+            kinds();
+            provenance();
+            rereads();
+            burst();
+            age();
+            generationRace();
+            tombstones();
+            replay();
+            System.out.println("FaultScannerTest [" + m + "]: " + (passed - before) + " passed");
+        }
+        mode = AospLogcat.DEFAULT;
         System.out.println("FaultScannerTest: " + passed + " passed");
+    }
+
+    /**
+     * The class test for fixture formats. Fixtures are printed for {@link AospLogcat#DEFAULT}, which
+     * must be the reader logd sees when this app runs logcat: an ordinary app uid with its own gid and
+     * app groups (inet, everybody, its shared gid), never root, system or log. 1.19 and 1.20 printed
+     * every fixture for a privileged reader, a format the screen never produces. A test that needs the
+     * uid column must ask for {@link AospLogcat.Reader#PRIVILEGED} by name.
+     */
+    static void fixtureFormat() {
+        AospLogcat.Reader app = AospLogcat.readerFor(UID, UID, 3003, 9997, 50045);
+        eq("this app is an unprivileged log reader", app, AospLogcat.Reader.APP);
+        eq("fixtures default to what this app gets", AospLogcat.DEFAULT, app);
+        eq("system is privileged", AospLogcat.readerFor(1000, 1000), AospLogcat.Reader.PRIVILEGED);
+        eq("log group is privileged", AospLogcat.readerFor(UID, UID, 1007), AospLogcat.Reader.PRIVILEGED);
+        eq("root is privileged", AospLogcat.readerFor(0, 0), AospLogcat.Reader.PRIVILEGED);
+        // And the default output really has no uid in it.
+        String d = AospLogcat.threadtimeEpochUid(1796606431876L, UID, 4245, 4245, 'I', "BDHRender", "probe 5");
+        eq("default line has no uid", d.contains(String.valueOf(UID)), false);
+        eq("default line = unprivileged line", d,
+                AospLogcat.threadtimeEpochUid(AospLogcat.Reader.APP, 1796606431876L, UID, 4245, 4245, 'I', "BDHRender", "probe 5"));
     }
 
     /**
@@ -72,17 +104,26 @@ public final class FaultScannerTest {
      * false. The golden string pins AospLogcat to the C format strings.
      */
     static void format() {
+        // What the screen prints for this app (logd gave it no uid: logprint.c prints six spaces).
         String real = AospLogcat.threadtimeEpochUid(1796606431876L, 10045, 4245, 4245, 'I', "BDHRender", "probe 5");
-        eq("golden pie line", real, "         1796606431.876 10045  4245  4245 I BDHRender: probe 5");
+        eq("golden pie line (app reader)", real, "         1796606431.876        4245  4245 I BDHRender: probe 5");
+        // What a privileged reader would get: the uid, its ':' turned into a space by threadtime.
+        String priv = AospLogcat.threadtimeEpochUid(AospLogcat.Reader.PRIVILEGED, 1796606431876L, 10045, 4245, 4245, 'I',
+                "BDHRender", "probe 5");
+        eq("golden pie line (privileged reader)", priv, "         1796606431.876 10045  4245  4245 I BDHRender: probe 5");
+        FaultScanner.Line pl = FaultScanner.parse(priv);
+        eq("privileged format parses", pl != null, true);
+        eq("privileged format uid", pl.uid, 10045);
+        eq("privileged format pid/tid", pl.pid + "/" + pl.tid, "4245/4245");
         FaultScanner.Line l = FaultScanner.parse(real);
         eq("real format parses", l != null, true);
-        eq("real format uid", l.uid, 10045);
+        eq("real format uid is blank", l.uid, FaultScanner.UID_BLANK);
         eq("real format pid/tid", l.pid + "/" + l.tid, "4245/4245");
         eq("real format tag", l.tag, "BDHRender");
         eq("real format msg", l.msg, "probe 5");
         eq("real format ms", l.ms, 1796606431876L);
-        eq("named uid prints as a name", AospLogcat.threadtimeEpochUid(0, 10005, 1, 1, 'I', "T", "m").contains(" u0_a5     1 "), true);
-        eq("long uid name prints as a number", AospLogcat.threadtimeEpochUid(0, 10045, 1, 1, 'I', "T", "m").contains(" 10045     1 "), true);
+        eq("named uid prints as a name", AospLogcat.threadtimeEpochUid(AospLogcat.Reader.PRIVILEGED, 0, 10005, 1, 1, 'I', "T", "m").contains(" u0_a5     1 "), true);
+        eq("long uid name prints as a number", AospLogcat.threadtimeEpochUid(AospLogcat.Reader.PRIVILEGED, 0, 10045, 1, 1, 'I', "T", "m").contains(" 10045     1 "), true);
         // Formats that keep the ':' (not threadtime) still parse.
         eq("colon after uid", FaultScanner.parse("1796606431.876 10045: 4245  4245 I BDHRender: probe 5").pid, 4245);
 
@@ -126,11 +167,36 @@ public final class FaultScannerTest {
         eq("old: stale before", old.stale, 1);
         FaultScanner.quarantine(new LogReader.Result(both, LogReader.ERROR), old);
         eq("old: unread", old.unread + "/" + old.stale + "/" + old.faults, "1/0/0");
+        // The previous-run scan reads the same format: a blank-uid fault of the old pid counts.
+        FaultScanner.Batch prev = new FaultScanner(UID, 0).scan(Arrays.asList(gsl), 4245, null);
+        eq("previous run: blank-uid fault counted", prev.faults, 1);
+    }
+
+    /**
+     * Lines read but none parsed is never log_ok, even with exit 0: it is what 1.19 and 1.20 did on
+     * the screen, shown in /status as log_parse_fail. logcat's dividers and blank lines are not lines.
+     */
+    static void parseFailures() {
+        List<String> alien = Arrays.asList("--------- beginning of main",
+                "12-06 12:10:20.000  4245  4245 I BDHRender: probe 7", "", "something else entirely");
+        FaultScanner.Batch b = new FaultScanner(UID, 0).scan(alien, 4245, "probe 7");
+        eq("none parsed", b.parsed, 0);
+        eq("parse failures counted (dividers and blanks excluded)", b.parseFail, 2);
+        eq("log_ok false when nothing parsed", FaultScanner.logOk(new LogReader.Result(alien, LogReader.OK), b), false);
+        // A batch that claims the probe but parsed nothing (a future bug) still isn't ok.
+        b.probeSeen = true;
+        eq("log_ok needs a parsed line", FaultScanner.logOk(new LogReader.Result(alien, LogReader.OK), b), false);
+        // Control: the same read with one real-format probe line parses and is ok.
+        List<String> mixed = new ArrayList<>(alien);
+        mixed.add(AospLogcat.threadtimeEpochUid(1796606431950L, UID, 4245, 4245, 'I', "BDHRender", "probe 7"));
+        FaultScanner.Batch m = new FaultScanner(UID, 0).scan(mixed, 4245, "probe 7");
+        eq("control: parsed", m.parsed + "/" + m.parseFail, "1/2");
+        eq("control: log_ok", FaultScanner.logOk(new LogReader.Result(mixed, LogReader.OK), m), true);
     }
 
     static void parsing() {        FaultScanner.Line l = FaultScanner.parse(tt(GSL));
         eq("parse pid", l.pid, 8968);
-        eq("parse uid", l.uid, UID);
+        eq("parse uid", l.uid, mode == AospLogcat.Reader.PRIVILEGED ? UID : FaultScanner.UID_BLANK);
         eq("parse prio", l.prio, 'W');
         eq("parse tag", l.tag, "Adreno-GSL");
         eq("parse ms", l.ms, ms(GSL));
@@ -179,9 +245,16 @@ public final class FaultScannerTest {
         // Our own prev-logcat dump re-logs the old lines under BDHDisplay.
         eq("own dump", one("12-06 13:50:43.000  7995  8100 W BDHDisplay: " + GSL, 7995).faults, 0);
         eq("other pid", one(GSL, 1234).faults, 0);
+        // A printed uid (privileged format) that isn't ours is rejected; ours, or a blank one, counts.
+        AospLogcat.Reader was = mode;
+        mode = AospLogcat.Reader.PRIVILEGED;
         eq("other uid", new FaultScanner(UID, 0).scan(Arrays.asList(tt(GSL, 10046)), 8968, null).faults, 0);
         eq("system uid", new FaultScanner(UID, 0).scan(Arrays.asList(tt(GSL, 0)), 8968, null).faults, 0);
         eq("named uid that is ours (u0_a5: short enough to print as a name)", new FaultScanner(10005, 0).scan(Arrays.asList(tt(GSL, 10005)), 8968, null).faults, 1);
+        eq("printed uid that is ours", new FaultScanner(UID, 0).scan(Arrays.asList(tt(GSL, UID)), 8968, null).faults, 1);
+        mode = AospLogcat.Reader.APP;
+        eq("blank uid is ours (logd filtered the read)", new FaultScanner(UID, 0).scan(Arrays.asList(tt(GSL, 10046)), 8968, null).faults, 1);
+        mode = was;
         // The probe proves the read sees this pid's own lines.
         FaultScanner.Batch p = new FaultScanner(UID, 0).scan(lines("12-06 12:10:20.000  8968  9100 I BDHRender: probe 7"), 8968, "probe 7");
         eq("probe seen", p.probeSeen, true);
