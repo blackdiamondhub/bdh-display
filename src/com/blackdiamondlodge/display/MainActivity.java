@@ -198,11 +198,15 @@ public class MainActivity extends Activity {
     /** The previous process (same boot) logged graphics faults; sent until one sample is accepted. */
     private volatile boolean faultInherited;
     private volatile boolean lastLogOk;
+    /** Static: one per process (an activity recreate() must not grant another stall). */
+    private static final DebugStall debugStall = new DebugStall();
     private volatile int lastLogLines;
     private volatile long faultsSeen;
     private volatile String lastFaultKinds = "";
     /** Fault lines found too late to act on (backlog, or logged while the screen wasn't eligible). */
     private volatile long faultsStale;
+    /** Fault lines from incomplete log reads (diagnostics only, never sent). */
+    private volatile long faultsUnread;
     private volatile String lastLogStatus = "idle";
     /** Stalls that would have been killed if the hub's "Restart frozen screens" were on (fresh, verified). */
     private volatile long wouldKills;
@@ -464,11 +468,16 @@ public class MainActivity extends Activity {
         long from = FaultScanner.actionableFrom(System.currentTimeMillis(), SystemClock.uptimeMillis(),
                 snap.eligibleSince, FAULT_WINDOW_MS);
         FaultScanner.Batch b = scanner.scan(rd.lines, android.os.Process.myPid(), probe, from);
+        // A read that didn't complete is never evidence: its faults become diagnostics only.
+        if (FaultScanner.quarantine(rd, b) && b.unread > 0) {
+            faultsUnread += b.unread;
+            DebugLog.w("render: logcat " + rd.status + "; " + b.unread + " fault line(s) kept as diagnostics");
+        }
         // The screen changed after the cutoff was taken: this batch's faults don't match the flags.
         if (FaultScanner.settle(b, snap.gen, stallPolicy.generation())) {
             DebugLog.w("render: screen changed while reading the log; faults kept as diagnostics");
         }
-        lastLogOk = rd.ok() && b.probeSeen;
+        lastLogOk = FaultScanner.logOk(rd, b);
         lastLogLines = b.lines;
         if (b.faults > 0) {
             faultsSeen += b.faults;
@@ -519,6 +528,7 @@ public class MainActivity extends Activity {
                 .put("would_kills", wouldKills)
                 .put("log_status", lastLogStatus)
                 .put("faults_stale", faultsStale)
+                .put("faults_unread", faultsUnread)
                 .put("main_stall_s", stall < 0 ? JSONObject.NULL : stall / 1000)
                 .put("frame_age_s", frame < 0 ? JSONObject.NULL : (now - frame) / 1000)
                 .put("log_ok", lastLogOk)
@@ -1962,6 +1972,7 @@ public class MainActivity extends Activity {
                         + "POST /reload                 [token] recreate the WebView\n"
                         + "POST /navigate?url=URL       [token] load a URL\n"
                         + "POST /hub?url=URL            [token] set the hub address and reconnect\n"
+                        + "POST /debug/stall?ms=N       [token] block the main thread N ms (max 60000; stall-watchdog test)\n"
                         + "token: X-Debug-Token header\n");
             case "/status":
                 return DebugServer.Response.json(statusJson().toString(2));
@@ -2004,6 +2015,20 @@ public class MainActivity extends Activity {
                 if (!"POST".equals(r.method)) return DebugServer.Response.text(400, "POST only\n");
                 if (!r.authorized()) return DebugServer.Response.text(401, "missing/invalid X-Debug-Token\n");
                 return control(r);
+            case "/debug/stall": {
+                DebugStall.Decision d = debugStall.check(r.method, r.authorized(), r.q("ms", ""));
+                if (d.status != 200) return DebugServer.Response.text(d.status, d.message + "\n");
+                final long ms = d.ms;
+                DebugLog.w("debug API stall: blocking the main thread for " + ms + " ms");
+                runOnUiThread(() -> {
+                    try {
+                        SystemClock.sleep(ms);
+                    } finally {
+                        debugStall.done();
+                    }
+                });
+                return DebugServer.Response.json(new JSONObject().put("ok", true).put("ms", ms).toString());
+            }
             default:
                 return DebugServer.Response.text(404, "not found\n");
         }
