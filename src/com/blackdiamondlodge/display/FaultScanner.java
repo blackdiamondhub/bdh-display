@@ -57,6 +57,21 @@ final class FaultScanner {
         return rd != null && rd.ok() && b != null && b.probeSeen;
     }
 
+    /**
+     * A read that didn't complete ({@code rd} not ok: non-zero exit, timeout, too big) is never fault
+     * evidence, whatever it printed: its fault lines move to {@link Batch#unread} (diagnostics for
+     * {@code /status} only), so the sample sends 0 fault lines and no kinds, and {@link #logOk} is false.
+     * Returns true if the read failed.
+     */
+    static boolean quarantine(LogReader.Result rd, Batch b) {
+        if (rd != null && rd.ok()) return false;
+        b.unread += b.faults + b.stale;
+        b.faults = 0;
+        b.stale = 0;
+        b.kinds.clear();
+        return true;
+    }
+
     private static final String PRIO = "VDIWEF";
 
     /** tag -> {minimum priority, kind, pattern}. */
@@ -98,6 +113,11 @@ final class FaultScanner {
         final Set<String> kinds = new LinkedHashSet<>();
         /** New fault lines older than the actionable window: diagnostics only, never acted on. */
         int stale;
+        /**
+         * Fault lines (actionable or stale) from a read that didn't complete (logcat exited non-zero,
+         * timed out or overflowed): diagnostics only, see {@link #quarantine}.
+         */
+        int unread;
         /** Whether {@code probe} was among the scanned pid's lines (proves the read works). */
         boolean probeSeen;
     }

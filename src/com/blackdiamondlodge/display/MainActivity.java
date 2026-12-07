@@ -198,12 +198,15 @@ public class MainActivity extends Activity {
     /** The previous process (same boot) logged graphics faults; sent until one sample is accepted. */
     private volatile boolean faultInherited;
     private volatile boolean lastLogOk;
-    private final DebugStall debugStall = new DebugStall();
+    /** Static: one per process (an activity recreate() must not grant another stall). */
+    private static final DebugStall debugStall = new DebugStall();
     private volatile int lastLogLines;
     private volatile long faultsSeen;
     private volatile String lastFaultKinds = "";
     /** Fault lines found too late to act on (backlog, or logged while the screen wasn't eligible). */
     private volatile long faultsStale;
+    /** Fault lines from incomplete log reads (diagnostics only, never sent). */
+    private volatile long faultsUnread;
     private volatile String lastLogStatus = "idle";
     /** Stalls that would have been killed if the hub's "Restart frozen screens" were on (fresh, verified). */
     private volatile long wouldKills;
@@ -465,6 +468,11 @@ public class MainActivity extends Activity {
         long from = FaultScanner.actionableFrom(System.currentTimeMillis(), SystemClock.uptimeMillis(),
                 snap.eligibleSince, FAULT_WINDOW_MS);
         FaultScanner.Batch b = scanner.scan(rd.lines, android.os.Process.myPid(), probe, from);
+        // A read that didn't complete is never evidence: its faults become diagnostics only.
+        if (FaultScanner.quarantine(rd, b) && b.unread > 0) {
+            faultsUnread += b.unread;
+            DebugLog.w("render: logcat " + rd.status + "; " + b.unread + " fault line(s) kept as diagnostics");
+        }
         // The screen changed after the cutoff was taken: this batch's faults don't match the flags.
         if (FaultScanner.settle(b, snap.gen, stallPolicy.generation())) {
             DebugLog.w("render: screen changed while reading the log; faults kept as diagnostics");
@@ -520,6 +528,7 @@ public class MainActivity extends Activity {
                 .put("would_kills", wouldKills)
                 .put("log_status", lastLogStatus)
                 .put("faults_stale", faultsStale)
+                .put("faults_unread", faultsUnread)
                 .put("main_stall_s", stall < 0 ? JSONObject.NULL : stall / 1000)
                 .put("frame_age_s", frame < 0 ? JSONObject.NULL : (now - frame) / 1000)
                 .put("log_ok", lastLogOk)

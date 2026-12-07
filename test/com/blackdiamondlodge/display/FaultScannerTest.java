@@ -97,6 +97,35 @@ public final class FaultScannerTest {
         eq("log_ok false when logcat failed", FaultScanner.logOk(new LogReader.Result(read, LogReader.ERROR), b), false);
         FaultScanner.Batch none = new FaultScanner(UID, 0).scan(read, 4245, "probe 6");
         eq("log_ok false without the probe", FaultScanner.logOk(new LogReader.Result(read, LogReader.OK), none), false);
+
+        // A failed read is never fault evidence, even when it printed a valid probe and a GPU fault.
+        String gsl = AospLogcat.threadtimeEpochUid(1796606431900L, UID, 4245, 4300, 'W', "Adreno-GSL",
+                "<gsl_ldd_control:548>: ioctl fd 121 code 0x400c0907 (IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID) failed: errno 71 Protocol error");
+        String probe = AospLogcat.threadtimeEpochUid(1796606431950L, UID, 4245, 4245, 'I', "BDHRender", "probe 7");
+        List<String> both = Arrays.asList(gsl, probe);
+        // Control: the same output from a completed read is a fault and log_ok.
+        LogReader.Result okRead = new LogReader.Result(both, LogReader.OK);
+        FaultScanner.Batch good = new FaultScanner(UID, 0).scan(both, 4245, "probe 7", 0);
+        eq("control: quarantine leaves an ok read", FaultScanner.quarantine(okRead, good), false);
+        eq("control: fault counted", good.faults, 1);
+        eq("control: kind", String.join(",", good.kinds), FaultScanner.GSL_PROTO);
+        eq("control: log_ok", FaultScanner.logOk(okRead, good), true);
+        for (String st : new String[]{LogReader.ERROR, LogReader.TIMEOUT, LogReader.TOO_BIG}) {
+            LogReader.Result bad = new LogReader.Result(both, st);
+            FaultScanner.Batch fb = new FaultScanner(UID, 0).scan(both, 4245, "probe 7", 0);
+            eq(st + ": probe parsed", fb.probeSeen, true);
+            eq(st + ": quarantined", FaultScanner.quarantine(bad, fb), true);
+            eq(st + ": fault_lines 0", fb.faults, 0);
+            eq(st + ": fault_kinds empty", fb.kinds.isEmpty(), true);
+            eq(st + ": stale 0", fb.stale, 0);
+            eq(st + ": kept as diagnostics", fb.unread, 1);
+            eq(st + ": log_ok false", FaultScanner.logOk(bad, fb), false);
+        }
+        // Old faults from a failed read are diagnostics too (not stale, which /status reports apart).
+        FaultScanner.Batch old = new FaultScanner(UID, 0).scan(both, 4245, "probe 7", Long.MAX_VALUE);
+        eq("old: stale before", old.stale, 1);
+        FaultScanner.quarantine(new LogReader.Result(both, LogReader.ERROR), old);
+        eq("old: unread", old.unread + "/" + old.stale + "/" + old.faults, "1/0/0");
     }
 
     static void parsing() {        FaultScanner.Line l = FaultScanner.parse(tt(GSL));
