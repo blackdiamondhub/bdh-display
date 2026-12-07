@@ -1,0 +1,221 @@
+package com.blackdiamondlodge.display;
+
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+/** Plain-JVM tests for {@link FaultScanner}. The fault lines are verbatim from the 2026-12-06 incident. */
+public final class FaultScannerTest {
+    private static int passed;
+    static final int UID = 10045;
+
+    /** A threadtime line ("12-06 12:10:24.884  8968  9038 W Tag: msg") as `-v threadtime -v epoch -v uid`. */
+    static String tt(String line) {
+        return tt(line, String.valueOf(UID));
+    }
+
+    static String tt(String line, String uid) {
+        // MM-DD HH:MM:SS.mmm pid tid P rest
+        String[] p = line.trim().split("\\s+", 6);
+        String[] md = p[0].split("-");
+        String[] hms = p[1].split("[:.]");
+        long s = LocalDateTime.of(2026, Integer.parseInt(md[0]), Integer.parseInt(md[1]), Integer.parseInt(hms[0]),
+                Integer.parseInt(hms[1]), Integer.parseInt(hms[2])).toEpochSecond(ZoneOffset.ofHours(-8));
+        return String.format("%d.%s %5s:%5s %5s %s %s", s, hms[3], uid, p[2], p[3], p[4], p[5]);
+    }
+
+    static long ms(String threadtime) {
+        String e = tt(threadtime).trim().split("\\s+")[0];
+        return Long.parseLong(e.replace(".", ""));
+    }
+
+    static List<String> lines(String... tt) {
+        List<String> out = new ArrayList<>();
+        for (String l : tt) out.add(tt(l));
+        return out;
+    }
+
+    // ---- verbatim lines (2026-12-05/06, MI display) ----
+    static final String GSL = "12-06 12:10:24.884  8968  9038 W Adreno-GSL: <gsl_ldd_control:548>: ioctl fd 121 code 0x400c0907 (IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID) failed: errno 71 Protocol error";
+    static final String GSL_SNAP = "12-06 12:10:24.884  8968  9038 W Adreno-GSL: <log_gpu_snapshot:457>: panel.gpuSnapshotPath is not set.not generating user snapshot";
+    static final String GSL_CMD = "12-06 12:28:10.964  8968  9038 W Adreno-GSL: <gsl_ldd_control:548>: ioctl fd 120 code 0xc040094a (IOCTL_KGSL_GPU_COMMAND) failed: errno 71 Protocol error";
+    static final String SWAP = "12-06 14:02:17.282  8968  8065 W OpenGLRenderer: swapBuffers encountered EGL error 12301 on 0x7c90b57280, halting rendering...";
+    static final String SF = "12-06 14:02:17.284  8968  8006 W SurfaceComposerClient: ComposerService remote (surfaceflinger) died [0x7cc2ea6e20]";
+    static final String EGL_DISC = "12-06 14:02:17.286  8968  8065 W libEGL  : EGLNativeWindowType 0x7cc2e6d010 disconnect failed";
+    static final String PIPE = "12-06 14:02:17.287  8968  8065 E OpenGLRenderer: Display event receiver pipe was closed or an error occurred.  events=0x9";
+
+    public static void main(String[] args) {
+        parsing();
+        kinds();
+        provenance();
+        rereads();
+        tombstones();
+        replay();
+        System.out.println("FaultScannerTest: " + passed + " passed");
+    }
+
+    static void parsing() {
+        FaultScanner.Line l = FaultScanner.parse(tt(GSL));
+        eq("parse pid", l.pid, 8968);
+        eq("parse uid", l.uid, UID);
+        eq("parse prio", l.prio, 'W');
+        eq("parse tag", l.tag, "Adreno-GSL");
+        eq("parse ms", l.ms, ms(GSL));
+        eq("parse padded tag", FaultScanner.parse(tt(EGL_DISC)).tag, "libEGL");
+        eq("uid name", FaultScanner.uidOf("u0_a45"), 10045);
+        eq("uid numeric", FaultScanner.uidOf("10045"), 10045);
+        eq("uid system name", FaultScanner.uidOf("root"), null);
+        eq("threadtime without epoch/uid is not parsed", FaultScanner.parse(GSL), null);
+        eq("garbage", FaultScanner.parse("--------- beginning of main"), null);
+        eq("null", FaultScanner.parse(null), null);
+    }
+
+    static FaultScanner.Batch one(String line, int pid) {
+        return new FaultScanner(UID, 0).scan(lines(line), pid, null);
+    }
+
+    static void kinds() {
+        eq("gsl_proto", one(GSL, 8968).kinds.contains(FaultScanner.GSL_PROTO), true);
+        eq("gsl_proto gpu command", one(GSL_CMD, 8968).faults, 1);
+        eq("gsl snapshot line is not a fault", one(GSL_SNAP, 8968).faults, 0);
+        eq("egl_swap", one(SWAP, 8968).kinds.contains(FaultScanner.EGL_SWAP), true);
+        eq("sf_died", one(SF, 8968).kinds.contains(FaultScanner.SF_DIED), true);
+        eq("sf_died under ComposerService", one(SF.replace("SurfaceComposerClient", "ComposerService"), 8968).faults, 1);
+        eq("libEGL W disconnect is not a fault", one(EGL_DISC, 8968).faults, 0);
+        eq("libEGL E swap", one("12-06 14:02:17.286  8968  8065 E libEGL  : eglSwapBuffersWithDamageKHR:1395 error 300d (EGL_BAD_SURFACE)", 8968).kinds
+                .contains(FaultScanner.EGL_SWAP), true);
+        eq("libEGL W swap is below E", one("12-06 14:02:17.286  8968  8065 W libEGL  : eglSwapBuffersWithDamageKHR:1395 error 300d (EGL_BAD_SURFACE)", 8968).faults, 0);
+        eq("other OpenGLRenderer E is not a fault", one(PIPE, 8968).faults, 0);
+        eq("Adreno-GSL at I is below W", one(GSL.replace(" W Adreno-GSL", " I Adreno-GSL"), 8968).faults, 0);
+        eq("Adreno banner", one("12-06 14:08:56.367  8968  8968 I Adreno  : QUALCOMM build          : ec0ba81, I046fbfb8e4", 8968).faults, 0);
+        FaultScanner.Batch all = new FaultScanner(UID, 0).scan(lines(GSL, GSL_SNAP, SWAP, SF, EGL_DISC, PIPE), 8968, null);
+        eq("burst count", all.faults, 3);
+        eq("burst kinds", all.kinds.toString(), "[gsl_proto, egl_swap, sf_died]");
+        eq("burst lines", all.lines, 6);
+    }
+
+    static void provenance() {
+        // The same text under page, WebView or app tags never counts.
+        String msg = GSL.substring(GSL.indexOf("<gsl_ldd"));
+        for (String tag : new String[]{"chromium", "cr_AwContents", "Console", "BDHDisplay", "WebViewFactory", "Adreno"}) {
+            eq("tag " + tag, one("12-06 12:10:24.884  8968  9038 E " + tag + ": " + msg, 8968).faults, 0);
+            eq("swap text under " + tag, one("12-06 14:02:17.282  8968  8065 E " + tag + ": " + SWAP.substring(SWAP.indexOf("swapBuffers")), 8968).faults, 0);
+        }
+        // A console line that quotes a whole fault line (what page script could write).
+        eq("quoted line", one("12-06 12:10:24.884  8968  8968 I chromium: [INFO:CONSOLE(1)] \"" + GSL + "\"", 8968).faults, 0);
+        // Our own prev-logcat dump re-logs the old lines under BDHDisplay.
+        eq("own dump", one("12-06 13:50:43.000  7995  8100 W BDHDisplay: " + GSL, 7995).faults, 0);
+        eq("other pid", one(GSL, 1234).faults, 0);
+        eq("other uid", new FaultScanner(UID, 0).scan(Arrays.asList(tt(GSL, "10046")), 8968, null).faults, 0);
+        eq("system uid", new FaultScanner(UID, 0).scan(Arrays.asList(tt(GSL, "root")), 8968, null).faults, 0);
+        eq("named uid that is ours", new FaultScanner(UID, 0).scan(Arrays.asList(tt(GSL, "u0_a45")), 8968, null).faults, 1);
+        // The probe proves the read sees this pid's own lines.
+        FaultScanner.Batch p = new FaultScanner(UID, 0).scan(lines("12-06 12:10:20.000  8968  9100 I BDHRender: probe 7"), 8968, "probe 7");
+        eq("probe seen", p.probeSeen, true);
+        eq("probe other pid", new FaultScanner(UID, 0).scan(lines("12-06 12:10:20.000  1111  9100 I BDHRender: probe 7"), 8968, "probe 7").probeSeen, false);
+    }
+
+    static void rereads() {
+        FaultScanner s = new FaultScanner(UID, 0);
+        List<String> a = lines(GSL, GSL_SNAP, "12-06 12:10:28.176  8968  9038 W Adreno-GSL: <gsl_ldd_control:548>: ioctl fd 121 code 0x400c0907 (IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID) failed: errno 71 Protocol error");
+        eq("first read", s.scan(a, 8968, null).faults, 2);
+        eq("since = last - 5 s", s.since(), ms("12-06 12:10:28.176  8968  9038 W x: y") - FaultScanner.OVERLAP_MS);
+        eq("same read again", s.scan(a, 8968, null).faults, 0);
+        List<String> b = new ArrayList<>(a.subList(1, 3));
+        b.add(tt(GSL_CMD));
+        FaultScanner.Batch o = s.scan(b, 8968, null);
+        eq("overlapping read counts only the new line", o.faults, 1);
+        eq("overlapping read new lines", o.lines, 1);
+        // A line older than the window can't come back as new (e.g. after the keys were rotated out).
+        eq("older than window", s.scan(lines(GSL.replace("12:10:24.884", "12:10:24.885")), 8968, null).faults, 0);
+        // Two identical texts at different times are two lines.
+        FaultScanner t = new FaultScanner(UID, 0);
+        eq("same text, other time", t.scan(lines(GSL, GSL.replace("12:10:24.884", "12:10:24.990")), 8968, null).faults, 2);
+        // Many reads of the same tail never inflate the count.
+        FaultScanner u = new FaultScanner(UID, 0);
+        int total = 0;
+        for (int i = 0; i < 20; i++) total += u.scan(lines(GSL, GSL_CMD), 8968, null).faults;
+        eq("20 rereads", total, 2);
+    }
+
+    static final String[] TOMB_GPU = {
+            "12-06 13:50:32.006  6006  6081 F libc    : Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x3 in tid 6081 (RenderThread), pid 6006 (ndlodge.display)",
+            "12-06 13:50:32.143  7857  7857 F DEBUG   : pid: 6006, tid: 6081, name: RenderThread  >>> com.blackdiamondlodge.display <<<",
+            "12-06 13:50:32.183  7857  7857 F DEBUG   :     #00 pc 000000000024a080  /vendor/lib64/egl/libGLESv2_adreno.so (EsxMemPool::PruneBusyList()+104)",
+            "12-06 13:50:32.183  7857  7857 F DEBUG   :     #01 pc 0000000000249d1c  /vendor/lib64/egl/libGLESv2_adreno.so (EsxMemPool::WaitForOneFreeBuffer()+68)",
+            "12-06 13:50:32.183  7857  7857 F DEBUG   :     #09 pc 0000000000017dd4  /system/lib64/libEGL.so (eglSwapBuffersWithDamageKHR+624)",
+    };
+    static final String[] TOMB_GPU_THREAD = {
+            "12-06 12:13:50.924  5914  5914 F DEBUG   : pid: 8968, tid: 9036, name: Chrome_InProcGp  >>> com.blackdiamondlodge.display <<<",
+            "12-06 12:13:50.955  5914  5914 F DEBUG   :     #00 pc 00000000034a87b0  /system/app/MonoChrome/lib/arm64/libmonochrome_64.so",
+    };
+    static final String[] TOMB_JNI = {
+            "12-05 13:33:50.741  4840  4840 F DEBUG   : pid: 11707, tid: 11707, name: ndlodge.display  >>> com.blackdiamondlodge.display <<<",
+            "12-05 13:33:50.741  4840  4840 F DEBUG   : Abort message: 'indirect_reference_table.cc:59] JNI ERROR (app bug): attempt to use stale WeakGlobal 0x383 (should be 0x4000383)'",
+            "12-05 13:33:50.745  4840  4840 F DEBUG   :     #00 pc 00000000000220ac  /system/lib64/libc.so (abort+116)",
+            "12-05 13:33:50.745  4840  4840 F DEBUG   :     #01 pc 00000000004641c4  /system/lib64/libart.so (art::Runtime::Abort(char const*)+1196)",
+    };
+    static final String[] TOMB_VIZ = {
+            "12-05 13:45:33.682  4932  4999 F libc    : Fatal signal 4 (SIGILL), code 1 (ILL_ILLOPC), fault addr 0x7ca2fe7200 in tid 4999 (VizWebView), pid 4932 (ndlodge.display)",
+            "12-05 13:45:33.778  8878  8878 F DEBUG   : pid: 4932, tid: 4999, name: VizWebView  >>> com.blackdiamondlodge.display <<<",
+            "12-05 13:45:33.816  8878  8878 F DEBUG   :     #00 pc 000000000857c200  /system/app/MonoChrome/lib/arm64/libmonochrome_64.so",
+    };
+
+    static void tombstones() {
+        FaultScanner.Batch g = new FaultScanner(UID, 0).scan(lines(TOMB_GPU), 6006, null);
+        eq("RenderThread tombstone with driver frames counts once", g.faults, 1);
+        eq("RenderThread tombstone kind", g.kinds.toString(), "[gpu_thread_crash]");
+        eq("GPU thread tombstone", new FaultScanner(UID, 0).scan(lines(TOMB_GPU_THREAD), 8968, null).faults, 1);
+        eq("JNI abort tombstone is not a GPU fault", new FaultScanner(UID, 0).scan(lines(TOMB_JNI), 11707, null).faults, 0);
+        eq("VizWebView SIGILL is not a GPU fault", new FaultScanner(UID, 0).scan(lines(TOMB_VIZ), 4932, null).faults, 0);
+        eq("tombstone for another pid", new FaultScanner(UID, 0).scan(lines(TOMB_GPU), 7995, null).faults, 0);
+        // A driver frame in a non-GPU thread's tombstone still counts (the crash is in the driver).
+        FaultScanner.Batch f = new FaultScanner(UID, 0).scan(lines(
+                "12-06 13:50:32.143  7857  7857 F DEBUG   : pid: 6006, tid: 6006, name: ndlodge.display  >>> com.blackdiamondlodge.display <<<",
+                TOMB_GPU[2]), 6006, null);
+        eq("driver frame on main thread", f.faults, 1);
+        // Header in one read, frames in the next (and reread): still one.
+        FaultScanner s = new FaultScanner(UID, 0);
+        int n = s.scan(lines(TOMB_GPU[0], TOMB_GPU[1]), 6006, null).faults;
+        n += s.scan(lines(TOMB_GPU[1], TOMB_GPU[2], TOMB_GPU[3]), 6006, null).faults;
+        n += s.scan(lines(TOMB_GPU[2], TOMB_GPU[3], TOMB_GPU[4]), 6006, null).faults;
+        eq("split tombstone", n, 1);
+        // A tombstone header written under another tag doesn't count.
+        eq("header under chromium", one(TOMB_GPU[1].replace("F DEBUG   ", "F chromium"), 6006).faults, 0);
+        eq("header below F", one(TOMB_GPU[1].replace("F DEBUG", "E DEBUG"), 6006).faults, 0);
+    }
+
+    /** The healthy 12-05 lines (two non-GPU crashes, banners, Davey, our own dumps) then the 12-06 fault. */
+    static void replay() {
+        List<String> day = new ArrayList<>();
+        day.addAll(Arrays.asList(TOMB_JNI));
+        day.add("12-05 13:34:01.329  4932  4932 I Adreno  : QUALCOMM build          : ec0ba81, I046fbfb8e4");
+        day.add("12-05 13:34:01.459  4932  5000 I Adreno  : PFP: 0x005ff112, ME: 0x005ff066");
+        day.add("12-05 13:34:01.500  4932  5000 D OpenGLRenderer: Skia GL Pipeline");
+        day.add("12-05 13:34:01.600  4932  5000 I OpenGLRenderer: Initialized EGL, version 1.4");
+        day.add("12-05 13:34:03.465  4932  5000 I OpenGLRenderer: Davey! duration=743ms; Flags=0, IntendedVsync=28316996601");
+        day.add("12-05 13:34:01.841  4932  4991 W BDHDisplay: 12-05 13:33:49.678 11707 11707 F ndlodge.displa: runtime.cc:558]   native: #03 pc 0000000000126324");
+        day.add("12-05 13:36:01.353  4932  5000 I ConfigStore: android::hardware::configstore::V1_0::ISurfaceFlingerConfigs::hasHDRDisplay retrieved: 0");
+        day.add("12-05 13:40:00.000  4932  4932 W android.os.Debug: failed to get memory consumption info: -1");
+        day.addAll(Arrays.asList(TOMB_VIZ));
+        day.add("12-06 09:00:00.000  8968  8968 I chromium: [INFO:CONSOLE(12)] \"cameras: errno 71 Protocol error swapBuffers\"");
+        // Every pid that ran that day, scanned as if it were ours: nothing before 12:10.
+        int before = 0;
+        for (int pid : new int[]{11707, 4932, 8968}) before += new FaultScanner(UID, 0).scan(lines(day.toArray(new String[0])), pid, null).faults;
+        eq("no fault before 12:10", before, 0);
+        day.add(GSL);
+        day.add(GSL_SNAP);
+        FaultScanner.Batch after = new FaultScanner(UID, 0).scan(lines(day.toArray(new String[0])), 8968, null);
+        eq("fault at 12:10", after.faults, 1);
+    }
+
+    static void eq(String what, Object got, Object want) {
+        if (got == null ? want != null : !got.equals(want)) {
+            System.err.println("FAIL " + what + ": got " + got + ", want " + want);
+            System.exit(1);
+        }
+        passed++;
+    }
+}

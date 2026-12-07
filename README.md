@@ -193,3 +193,22 @@ uncleanly. It is classified as `reboots`, `upgrades`, `bg_kills` or `process_dea
 as `prev-logcat`. `/status` shows `lifetime` counters (persisted across runs), `last_unclean_exit`,
 and `mem_history` (the last 20 samples, about 10 min). The history is also logged on a renderer
 crash or hang and under memory pressure.
+
+## Frozen screens (1.19)
+
+- **Render telemetry.** Every 30 s the `render-tx` thread reads this app's own native log lines
+  (`logcat -v threadtime -v epoch -v uid`, no READ_LOGS) and counts graphics faults by an
+  allowlist of tags (`Adreno-GSL`, `libEGL`, `OpenGLRenderer`, `SurfaceComposerClient`,
+  `ComposerService`, and GPU-thread tombstones; never WebView or console lines). It then sends one
+  signed sample to the hub (`/wall-screens/device/render/`). The key is agreed once with ECDH P-256
+  using the screen's remote sign-in credential and is never sent. Each sample is HMAC-signed and
+  echoes the `hub_nonce` from the last verified reply. Only a verified reply can change the cached
+  "Restart frozen screens" setting.
+- **Stall watchdog.** The `stall-wd` thread pings the main looper. If it has been silent for 30 s
+  while the screen is on and visible, the process is killed so that Connect starts a fresh one.
+  Limits: a 60 s wake grace, a process at least 60 s old, no renderer recovery in the last 60 s,
+  the setting on, and at most 3 kills an hour per boot. Each kill is reserved in prefs before it
+  happens, and there is no kill if that write fails.
+- `/status` → `render` shows the post result, key and nonce state, the watchdog decision,
+  `main_stall_s`, `frame_age_s`, `log_ok`, fault counts and the last sample.
+  `lifetime.ui_stalls` counts watchdog kills.

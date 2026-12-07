@@ -95,7 +95,7 @@ public class MainActivity extends Activity {
     private View fullscreenView;
     private WebChromeClient.CustomViewCallback fullscreenCallback;
     private SharedPreferences prefs;
-    private String hubUrl;
+    private volatile String hubUrl;
     private boolean mainFrameError;
     private long retryDelayMs = 5_000;
     private int crashes, hangs, recycles, loadErrors;
@@ -110,7 +110,7 @@ public class MainActivity extends Activity {
     private static final int SAMPLE_RING = 20;
     private static final long MEM_DUMP_THROTTLE_MS = 2 * 60_000;
     private static final String[] COUNTERS = {"starts", "renderer_crashes", "renderer_oom", "hangs",
-            "process_deaths", "reboots", "upgrades", "bg_kills", "low_memory"};
+            "process_deaths", "reboots", "upgrades", "bg_kills", "low_memory", "ui_stalls"};
     private final ArrayDeque<String> memRing = new ArrayDeque<>();
     private final long startedWallMs = System.currentTimeMillis();
     private HandlerThread diagThread;
@@ -175,6 +175,37 @@ public class MainActivity extends Activity {
     private WebMessagePort wallPort;
     private final java.security.SecureRandom random = new java.security.SecureRandom();
 
+    // ---- Render telemetry and the frozen-UI watchdog (1.19) ----
+    /** Signed sample to the hub this often (render-tx thread). */
+    private static final long RENDER_MS = 30_000;
+    /** The stall watchdog's tick (its own plain thread: no Handler, no log I/O before a kill). */
+    private static final long STALL_TICK_MS = 2_000;
+    /** The pulse view forces one window frame this often, so frame_age_s means something on a still page. */
+    private static final long PULSE_MS = 10_000;
+    private static final String P_STALL_BOOT = "stall_kill_boot", P_STALL_TIMES = "stall_kills",
+            P_STALL_LAST = "last_stall_kill";
+    private HandlerThread renderThread, framesThread;
+    private Handler renderH;
+    private RenderClient render;
+    private FaultScanner scanner;
+    private final StallPolicy stallPolicy = new StallPolicy();
+    private final long processStartUptime = SystemClock.uptimeMillis();
+    /** uptimeMillis of the last renderer recovery (recreate), or -1. */
+    private volatile long lastRecovery = -1;
+    /** uptimeMillis of the last frame the window's RenderThread finished, or -1. */
+    private volatile long lastFrameAt = -1;
+    private volatile String stallDecision = "idle";
+    /** The previous process (same boot) logged graphics faults; sent until one sample is accepted. */
+    private volatile boolean faultInherited;
+    private volatile boolean lastLogOk;
+    private volatile int lastLogLines;
+    private volatile long faultsSeen;
+    private volatile String lastFaultKinds = "";
+    private long probeN;
+    private Thread stallWd;
+    private View pulse;
+    private boolean pulseOn;
+
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -193,7 +224,7 @@ public class MainActivity extends Activity {
         signinThread = new HandlerThread("signin");
         signinThread.start();
         signinH = new Handler(signinThread.getLooper());
-        signin = new RemoteSignin(new RemoteSignin.Store() {
+        RemoteSignin.Store store = new RemoteSignin.Store() {
             @Override public String get(String k) { return prefs.getString(k, null); }
             @Override public void put(Map<String, String> v) {
                 SharedPreferences.Editor e = prefs.edit();
@@ -202,11 +233,14 @@ public class MainActivity extends Activity {
                 }
                 e.commit();
             }
-        }, new RemoteSignin.Cookies() {
+        };
+        signin = new RemoteSignin(store, new RemoteSignin.Cookies() {
             @Override public String get(String url) { return CookieManager.getInstance().getCookie(url); }
             @Override public void set(String url, String c) { CookieManager.getInstance().setCookie(url, c); }
             @Override public void flush() { CookieManager.getInstance().flush(); }
         }, random, versionName());
+        render = new RenderClient(store, RenderClient.urlHttp(10_000), random);
+        scanner = new FaultScanner(android.os.Process.myUid(), startedWallMs);
         marker = new RunMarker(new File(getFilesDir(), "run.marker"));
         checkPreviousRun();
         bump("starts");
@@ -237,6 +271,181 @@ public class MainActivity extends Activity {
         h.postDelayed(listenDiscover, 10_000);
         h.postDelayed(listenWatch, LISTEN_WATCH_MS);
         scheduleRecycle();
+        startRenderWatch();
+    }
+
+    // ---- Render telemetry and the frozen-UI watchdog ------------------------------
+
+    private void startRenderWatch() {
+        // Frames: the time of the last finished window frame, recorded off the main thread.
+        framesThread = new HandlerThread("frames");
+        framesThread.start();
+        try {
+            getWindow().addOnFrameMetricsAvailableListener(
+                    (w, m, dropped) -> lastFrameAt = SystemClock.uptimeMillis(), new Handler(framesThread.getLooper()));
+        } catch (Throwable t) {
+            DebugLog.w("frame metrics unavailable: " + t);
+        }
+        pulse = new View(this);
+        root.addView(pulse, new FrameLayout.LayoutParams(1, 1, Gravity.BOTTOM | Gravity.END));
+        h.postDelayed(pulser, PULSE_MS);
+
+        renderThread = new HandlerThread("render-tx");
+        renderThread.start();
+        renderH = new Handler(renderThread.getLooper());
+        renderH.postDelayed(renderTick, 15_000);
+
+        stallWd = new Thread(this::stallLoop, "stall-wd");
+        stallWd.setDaemon(true);
+        stallWd.start();
+    }
+
+    /** Flips a 1x1 pixel between two blacks: invisible, but the window must draw a frame. */
+    private final Runnable pulser = new Runnable() {
+        @Override
+        public void run() {
+            h.postDelayed(this, PULSE_MS);
+            pulseOn = !pulseOn;
+            pulse.setBackgroundColor(pulseOn ? 0xff010101 : 0xff000000);
+        }
+    };
+
+    /** [screen on, visible]; null = unknown (never treated as on). Safe off the main thread. */
+    private Boolean[] screenState() {
+        Boolean on = null;
+        try {
+            android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+            android.view.Display d = getWindowManager().getDefaultDisplay();
+            on = pm.isInteractive() && d.getState() == android.view.Display.STATE_ON;
+        } catch (Throwable ignored) {
+        }
+        return new Boolean[]{on, destroyed ? null : !stopped};
+    }
+
+    /**
+     * The stall watchdog. Pings the main looper (front of queue) and asks {@link StallPolicy} whether
+     * the silence is a freeze worth a process kill. Before killing it reserves the kill in prefs with
+     * commit(); if that write fails it does not kill. No log I/O on this path before the kill.
+     */
+    private void stallLoop() {
+        StallPolicy.Ledger ledger = new StallPolicy.Ledger() {
+            @Override public String boot() { return prefs.getString(P_STALL_BOOT, null); }
+            @Override public List<Long> times() { return StallPolicy.decode(prefs.getString(P_STALL_TIMES, null)); }
+            @Override public boolean commit(String boot, List<Long> times) {
+                long now = SystemClock.uptimeMillis();
+                return prefs.edit().putString(P_STALL_BOOT, boot).putString(P_STALL_TIMES, StallPolicy.encode(times))
+                        .putLong("n_ui_stalls", prefs.getLong("n_ui_stalls", 0) + 1)
+                        .putString(P_STALL_LAST, "stall_ms=" + stallPolicy.stallMs(now) + " at_wall_ms="
+                                + System.currentTimeMillis() + " pid=" + android.os.Process.myPid())
+                        .commit();
+            }
+        };
+        while (!destroyed) {
+            try {
+                Thread.sleep(STALL_TICK_MS);
+            } catch (InterruptedException e) {
+                return;
+            }
+            try {
+                long now = SystemClock.uptimeMillis();
+                Boolean[] s = screenState();
+                stallPolicy.observe(now, s[0], s[1]);
+                final long tok = stallPolicy.ping(now);
+                if (tok >= 0) h.postAtFrontOfQueue(() -> stallPolicy.pong(tok));
+                String d = stallPolicy.decide(now, processStartUptime, lastRecovery, render.restartFrozen(),
+                        bootId, ledger.boot(), ledger.times());
+                stallDecision = d;
+                if (StallPolicy.KILL.equals(d)) {
+                    if (StallPolicy.tryReserve(now, bootId, ledger)) {
+                        android.os.Process.killProcess(android.os.Process.myPid());
+                    } else {
+                        stallDecision = "reserve_failed";
+                    }
+                }
+            } catch (Throwable t) {
+                stallDecision = "error " + t.getClass().getSimpleName();
+            }
+        }
+    }
+
+    /** Every RENDER_MS on render-tx: read our own native log lines, then send one signed sample. */
+    private final Runnable renderTick = new Runnable() {
+        @Override
+        public void run() {
+            if (destroyed) return;
+            renderH.postDelayed(this, RENDER_MS);
+            try {
+                renderOnce();
+            } catch (Throwable t) {
+                DebugLog.w("render: " + t);
+            }
+        }
+    };
+
+    private void renderOnce() {
+        String hub = hubUrl;
+        String origin = RemoteSignin.origin(hub);
+        String cred = signin.credential(hub);
+        String k = render.ensureKey(origin, cred, SystemClock.uptimeMillis());
+
+        String probe = "probe " + (++probeN);
+        Log.i("BDHRender", probe);
+        long since = scanner.since();
+        List<String> lines = logcatLines("-d", "-v", "threadtime", "-v", "epoch", "-v", "uid",
+                "-b", "main,system,crash", "-T", String.format(Locale.US, "%d.%03d", since / 1000, since % 1000));
+        FaultScanner.Batch b = scanner.scan(lines, android.os.Process.myPid(), probe);
+        lastLogOk = b.probeSeen;
+        lastLogLines = b.lines;
+        if (b.faults > 0) {
+            faultsSeen += b.faults;
+            lastFaultKinds = String.join(",", b.kinds);
+            DebugLog.w("render: " + b.faults + " graphics fault line(s): " + lastFaultKinds);
+        }
+        if (!"ok".equals(k)) return;
+
+        long now = SystemClock.uptimeMillis();
+        Boolean[] st = screenState();
+        boolean showing = Boolean.TRUE.equals(st[0]) && Boolean.TRUE.equals(st[1]);
+        long frame = lastFrameAt;
+        long stall = stallPolicy.stallMs(now);
+        RenderClient.Sample s = new RenderClient.Sample();
+        s.bootId = bootId;
+        s.uptimeS = (SystemClock.elapsedRealtime() - startedAt) / 1000;
+        s.screenOn = st[0];
+        s.visible = st[1];
+        // Only meaningful while the window is meant to draw; unknown otherwise (never "fresh").
+        s.frameAgeS = showing && frame >= 0 ? (now - frame) / 1000 : null;
+        s.mainStallS = stall < 0 ? null : stall / 1000;
+        s.faultLines = b.faults;
+        s.faultKinds = b.kinds;
+        s.faultInherited = faultInherited;
+        s.logOk = b.probeSeen;
+        s.logLines = b.lines;
+        s.stallKills = (int) Math.min(Integer.MAX_VALUE, prefs.getLong("n_ui_stalls", 0));
+        s.measuredAt = now;
+        String r = render.send(origin, cred, s, SystemClock.uptimeMillis(), System.currentTimeMillis() / 1000);
+        if ("ok".equals(r)) faultInherited = false;
+    }
+
+    private JSONObject renderJson() throws Exception {
+        long now = SystemClock.uptimeMillis();
+        long stall = stallPolicy.stallMs(now);
+        long frame = lastFrameAt;
+        String cred = signin == null ? null : signin.credential(hubUrl);
+        return new JSONObject()
+                .put("state", render == null ? "off" : render.last())
+                .put("key", render != null && render.hasKey(RenderClient.screenId(cred)))
+                .put("nonce", render != null && render.nonce() != null)
+                .put("restart_frozen", render == null || render.restartFrozen())
+                .put("watchdog", stallDecision)
+                .put("main_stall_s", stall < 0 ? JSONObject.NULL : stall / 1000)
+                .put("frame_age_s", frame < 0 ? JSONObject.NULL : (now - frame) / 1000)
+                .put("log_ok", lastLogOk)
+                .put("log_lines", lastLogLines)
+                .put("faults_seen", faultsSeen)
+                .put("last_fault_kinds", lastFaultKinds)
+                .put("fault_inherited", faultInherited)
+                .put("last_sample", render == null ? JSONObject.NULL : jsonOrNull(render.lastBody()));
     }
 
     // ---- Wake-word listening ---------------------------------------------------
@@ -788,6 +997,7 @@ public class MainActivity extends Activity {
     }
 
     private void recreate(String why, long delayMs) {
+        lastRecovery = SystemClock.uptimeMillis(); // the stall watchdog stays out of the way of a recovery
         log("recreating webview: " + why);
         destroyWebView();
         h.removeCallbacks(retryLoad);
@@ -1455,7 +1665,8 @@ public class MainActivity extends Activity {
                 .put("last_unclean_exit", jsonOrNull(prefs.getString("last_unclean_exit", null)))
                 .put("token_configured", !BuildInfo.DEBUG_TOKEN_SHA256.isEmpty())
                 .put("time_zone", tzState)
-                .put("listen", listenJson());
+                .put("listen", listenJson())
+                .put("render", renderJson());
     }
 
     private static Object jsonOrNull(String s) {
@@ -1512,13 +1723,39 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {
         }
         DebugLog.w("previous run ended uncleanly: " + reason + " " + prev);
+        String stallKill = prefs.getString(P_STALL_LAST, null);
+        if (stallKill != null) {
+            DebugLog.w("previous run was ended by the stall watchdog: " + stallKill);
+            prefs.edit().remove(P_STALL_LAST).apply();
+        }
         if (RunMarker.EXIT_DIED.equals(reason)) {
+            // EXIT_DIED means the same kernel boot (a reboot classifies as EXIT_REBOOT).
             final String pid = prev.getProperty("pid", "");
+            long started;
+            try {
+                started = Long.parseLong(prev.getProperty("started_wall_ms", "0"));
+            } catch (NumberFormatException e) {
+                started = 0;
+            }
+            final long prevStarted = started;
             diag.post(() -> {
                 // Same uid survives a restart, so the dead pid's lines (and its tombstone) are still readable.
                 List<String> lines = RunMarker.filterLogcat(
                         logcatLines("-d", "-v", "threadtime", "-b", "main,system,crash", "-t", "5000"), pid, 200);
                 DebugLog.w("prev-logcat pid " + pid + " (" + lines.size() + " lines):\n" + String.join("\n", lines));
+                try {
+                    int p = Integer.parseInt(pid);
+                    if (prevStarted <= 0) return;
+                    FaultScanner prevScan = new FaultScanner(android.os.Process.myUid(), prevStarted);
+                    FaultScanner.Batch b = prevScan.scan(logcatLines("-d", "-v", "threadtime", "-v", "epoch",
+                            "-v", "uid", "-b", "main,system,crash", "-t", "5000"), p, null);
+                    if (b.faults > 0) {
+                        faultInherited = true;
+                        DebugLog.w("previous run (pid " + pid + ") logged " + b.faults + " graphics fault line(s): "
+                                + String.join(",", b.kinds));
+                    }
+                } catch (NumberFormatException ignored) {
+                }
             });
         }
     }
@@ -1860,6 +2097,9 @@ public class MainActivity extends Activity {
         }
         diagThread.quitSafely();
         signinThread.quitSafely();
+        if (renderThread != null) renderThread.quitSafely();
+        if (framesThread != null) framesThread.quitSafely();
+        if (stallWd != null) stallWd.interrupt();
         super.onDestroy();
     }
 }

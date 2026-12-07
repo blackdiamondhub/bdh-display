@@ -161,7 +161,8 @@ final class RemoteSignin {
         return credential(hubUrl) != null;
     }
 
-    private String credential(String hubUrl) {
+    /** "BDH-Screen id:secret" for the hub at {@code hubUrl}, or null (also used by RenderClient). */
+    String credential(String hubUrl) {
         String id = store.get(K_ID), secret = store.get(K_SECRET), o = store.get(K_ORIGIN);
         if (id == null || secret == null || o == null || !ID.matcher(id).matches()
                 || !SECRET.matcher(secret).matches() || !o.equals(origin(hubUrl))) return null;
