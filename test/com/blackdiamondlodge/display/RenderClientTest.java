@@ -29,12 +29,19 @@ public final class RenderClientTest {
     static final class Prefs implements RemoteSignin.Store {
         final Map<String, String> m = new HashMap<>();
         int writes;
+        /** Every write fails (disk full, commit() false). */
+        boolean failWrites;
+        /** Only the write that stores the agreed key fails. */
+        boolean failKeySave;
         public String get(String k) { return m.get(k); }
-        public void put(Map<String, String> v) {
+        public boolean put(Map<String, String> v) {
+            if (failWrites) return false;
+            if (failKeySave && v.get(RenderClient.K_KEY) != null) return false;
             writes++;
             for (Map.Entry<String, String> e : v.entrySet()) {
                 if (e.getValue() == null) m.remove(e.getKey()); else m.put(e.getKey(), e.getValue());
             }
+            return true;
         }
     }
 
@@ -43,7 +50,7 @@ public final class RenderClientTest {
         final SecureRandom r = new SecureRandom();
         byte[] kioskPub, hubPub, key;
         String lastNonce;
-        boolean loseNextReply, badSig, sigForOtherSeq, noSig;
+        boolean loseNextReply, badSig, sigForOtherSeq, noSig, notFound;
         boolean restart = true;
         int keyCalls;
         String status401;
@@ -89,6 +96,7 @@ public final class RenderClientTest {
         }
 
         RenderClient.Reply sample(Map<String, String> h, byte[] body, String text) {
+            if (notFound) return json(404, "<html>Not Found</html>", null);
             if (status401 != null) return json(401, "{\"ok\": false, \"error\": \"" + status401 + "\"}", null);
             String auth = h.get("Authorization");
             Matcher seq = Pattern.compile("\"seq\":(\\d+),\"ts\":(\\d+)").matcher(text);
@@ -136,6 +144,9 @@ public final class RenderClientTest {
         bodyShape();
         keyAgreement();
         samples();
+        restartGate();
+        storeFailures();
+        errorCodes();
         urlHttp();
         System.out.println("RenderClientTest: " + passed + " passed");
     }
@@ -203,7 +214,7 @@ public final class RenderClientTest {
         Prefs s = new Prefs();
         RenderClient bad = new RenderClient(s, (url, hd, body) ->
                 Hub.json(200, "{\"ok\": true, \"pub\": \"" + RenderCrypto.b64url(new byte[65]) + "\"}", null), new SecureRandom());
-        eq("off-curve hub key", bad.ensureKey(ORIGIN, CRED, 0), "key: bad hub key");
+        eq("off-curve hub key", bad.ensureKey(ORIGIN, CRED, 0), "key: bad_hub_key");
         eq("no key stored", s.get(RenderClient.K_KEY), null);
     }
 
@@ -243,10 +254,10 @@ public final class RenderClientTest {
         eq("no sig", c.send(ORIGIN, CRED, sample(4000), 4000, 1796600060L), "unsigned_reply");
         hub.noSig = false;
         eq("nonce from an unverified reply never used", c.nonce(), n2);
-        eq("restart setting from an unverified reply ignored", c.restartFrozen(), true);
+        eq("an unverified reply turns the kill path off", c.restartFrozen(4000), false);
         eq("send after unverified", c.send(ORIGIN, CRED, sample(5000), 5000, 1796600090L), "ok");
         eq("echoes the last verified nonce", nonceIn(hub.bodies.get(hub.bodies.size() - 1)), n2);
-        eq("verified restart_frozen off", c.restartFrozen(), false);
+        eq("verified restart_frozen off", c.restartFrozen(5000), false);
         hub.restart = true;
 
         // Seq survives a process restart (same prefs); a new boot starts again at 1.
@@ -289,6 +300,127 @@ public final class RenderClientTest {
         eq("new key matches hub", RenderCrypto.hex(RenderCrypto.unb64url(p.get(RenderClient.K_KEY))), RenderCrypto.hex(hub.key));
         hub.status401 = null;
         eq("after rekey", c.send(ORIGIN, CRED, sample(0), 0, 1796600200L), "ok");
+    }
+
+    /**
+     * Review HIGH 3: the kill path is on only right after a verified reply that says
+     * restart_frozen=true. afcc7ff defaulted to on and persisted the flag.
+     */
+    static void restartGate() {
+        Prefs p = new Prefs();
+        p.m.put("restart_frozen", "1"); // what afcc7ff stored
+        Hub hub = new Hub();
+        RenderClient c = new RenderClient(p, hub, new SecureRandom());
+        eq("no reply yet: off", c.restartFrozen(0), false);
+        c.ensureKey(ORIGIN, CRED, 0);
+        eq("key only: off", c.restartFrozen(0), false);
+        eq("verified true", c.send(ORIGIN, CRED, sample(10_000), 10_000, 1796600000L), "ok");
+        eq("verified true: on", c.restartFrozen(10_000), true);
+        eq("verified true, 120 s later: on", c.restartFrozen(10_000 + RenderClient.REPLY_FRESH_MS), true);
+        eq("verified true, 121 s later: off", c.restartFrozen(10_000 + 121_000), false);
+        eq("clock before the send: off", c.restartFrozen(9_999), false);
+        // A new process (same prefs) knows nothing until its own verified reply.
+        eq("new process: off", new RenderClient(p, hub, new SecureRandom()).restartFrozen(10_000), false);
+        // Unsigned reply carrying true.
+        c.send(ORIGIN, CRED, sample(20_000), 20_000, 1796600030L);
+        hub.noSig = true;
+        eq("unsigned reply", c.send(ORIGIN, CRED, sample(21_000), 21_000, 1796600031L), "unsigned_reply");
+        eq("unsigned true: off", c.restartFrozen(21_000), false);
+        hub.noSig = false;
+        // A hub without the render endpoint (older image).
+        c.send(ORIGIN, CRED, sample(30_000), 30_000, 1796600060L);
+        eq("on again", c.restartFrozen(30_000), true);
+        hub.notFound = true;
+        eq("404 hub", c.send(ORIGIN, CRED, sample(31_000), 31_000, 1796600061L), "404");
+        eq("404 hub: off", c.restartFrozen(31_000), false);
+        hub.notFound = false;
+        // Verified false.
+        hub.restart = false;
+        eq("verified false", c.send(ORIGIN, CRED, sample(40_000), 40_000, 1796600090L), "ok");
+        eq("verified false: off", c.restartFrozen(40_000), false);
+        hub.restart = true;
+        // Transport failure after a verified true.
+        c.send(ORIGIN, CRED, sample(50_000), 50_000, 1796600120L);
+        RenderClient.Http down = (u, h, b) -> { throw new IOException("down"); };
+        RenderClient d = new RenderClient(p, down, new SecureRandom());
+        eq("down: off", d.restartFrozen(50_000), false);
+        hub.status401 = "bad_sig";
+        c.send(ORIGIN, CRED, sample(51_000), 51_000, 1796600121L);
+        eq("error reply: off", c.restartFrozen(51_000), false);
+        hub.status401 = null;
+        // Never persisted.
+        eq("nothing about it in prefs (beyond the stale key)", p.m.keySet().stream()
+                .filter(k -> k.contains("restart") && !k.equals("restart_frozen")).count(), 0L);
+    }
+
+    /** Review MED 6: a write that fails stops the step; nothing goes out unstored. */
+    static void storeFailures() {
+        // The pending key pair can't be stored: no key request at all.
+        Prefs p = new Prefs();
+        p.failWrites = true;
+        Hub hub = new Hub();
+        RenderClient c = new RenderClient(p, hub, new SecureRandom());
+        eq("pending pair not stored", c.ensureKey(ORIGIN, CRED, 0), "store_failed");
+        eq("no HTTP without a stored pair", hub.bodies.size(), 0);
+
+        // The agreed key can't be stored: not provisioned, the pending pair is kept, a retry (same pub)
+        // ends with the same key.
+        Prefs q = new Prefs();
+        q.failKeySave = true;
+        Hub h2 = new Hub();
+        RenderClient k = new RenderClient(q, h2, new SecureRandom());
+        eq("key not stored", k.ensureKey(ORIGIN, CRED, 0), "store_failed");
+        eq("not provisioned", k.hasKey(ID), false);
+        eq("pending kept", q.get(RenderClient.K_PEND_PUB) != null, true);
+        q.failKeySave = false;
+        eq("retry stores it", k.ensureKey(ORIGIN, CRED, 0), "ok");
+        eq("same key as the hub", RenderCrypto.hex(RenderCrypto.unb64url(q.get(RenderClient.K_KEY))), RenderCrypto.hex(h2.key));
+
+        // The next seq can't be stored: nothing is sent.
+        int before = h2.bodies.size();
+        q.failWrites = true;
+        eq("seq not stored", k.send(ORIGIN, CRED, sample(0), 0, 1796600000L), "store_failed");
+        eq("no HTTP without a stored seq", h2.bodies.size(), before);
+        eq("nextSeq reports the failure", k.nextSeq(BOOT), -1L);
+        q.failWrites = false;
+        eq("sends once writes work", k.send(ORIGIN, CRED, sample(0), 0, 1796600000L), "ok");
+
+        // Re-enrolled, and the old key can't be wiped: stop.
+        Prefs r = new Prefs();
+        r.m.put(RenderClient.K_KEY, RenderCrypto.b64url(new byte[32]));
+        r.m.put(RenderClient.K_KEY_FOR, "fedcba9876543210");
+        r.failWrites = true;
+        Hub h3 = new Hub();
+        eq("old key not wiped", new RenderClient(r, h3, new SecureRandom()).ensureKey(ORIGIN, CRED, 0), "store_failed");
+        eq("no HTTP", h3.bodies.size(), 0);
+    }
+
+    /** Review MED 8: status shows only HTTP codes and allowlisted protocol codes, never reply text. */
+    static void errorCodes() {
+        Prefs p = new Prefs();
+        Hub hub = new Hub();
+        RenderClient c = new RenderClient(p, hub, new SecureRandom());
+        c.ensureKey(ORIGIN, CRED, 0);
+        hub.status401 = "<img src=x onerror=alert(1)> token=abc";
+        eq("hostile error text", c.send(ORIGIN, CRED, sample(0), 0, 1), "401 other");
+        eq("hostile text not in status", c.last().contains("img") || c.last().contains("token"), false);
+        hub.status401 = "replay";
+        eq("allowlisted", c.send(ORIGIN, CRED, sample(0), 0, 1), "401 replay");
+        hub.status401 = null;
+        for (String e : new String[]{"bad_key", "key_set", "no_vault", "too_big", "no_auth", "no_key", "schema",
+                "bad_sig", "clock", "retired_boot", "replay", "bad", "forbidden"}) {
+            eq("code " + e, RenderClient.code(e), e);
+        }
+        eq("hub's 'unknown screen'", RenderClient.code("unknown screen"), "unknown_screen");
+        eq("unknown code", RenderClient.code("Traceback (most recent call last)"), "other");
+        eq("near miss", RenderClient.code("replay "), "other");
+        eq("null", RenderClient.code(null), null);
+        // The key endpoint's errors go through the same list.
+        Prefs q = new Prefs();
+        RenderClient k = new RenderClient(q, (u, h, b) -> Hub.json(401, "{\"ok\": false, \"error\": \"unknown screen\"}", null), new SecureRandom());
+        eq("key: unknown screen", k.ensureKey(ORIGIN, CRED, 0), "key: 401 unknown_screen");
+        RenderClient k2 = new RenderClient(new Prefs(), (u, h, b) -> Hub.json(500, "{\"ok\": false, \"error\": \"Internal: /app/x.py line 3\"}", null), new SecureRandom());
+        eq("key: free text", k2.ensureKey(ORIGIN, CRED, 0), "key: 500 other");
     }
 
     /** The real transport against a local server: headers lower-cased, error bodies read. */

@@ -51,6 +51,8 @@ public final class FaultScannerTest {
         kinds();
         provenance();
         rereads();
+        burst();
+        age();
         tombstones();
         replay();
         System.out.println("FaultScannerTest: " + passed + " passed");
@@ -121,7 +123,7 @@ public final class FaultScannerTest {
         FaultScanner s = new FaultScanner(UID, 0);
         List<String> a = lines(GSL, GSL_SNAP, "12-06 12:10:28.176  8968  9038 W Adreno-GSL: <gsl_ldd_control:548>: ioctl fd 121 code 0x400c0907 (IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID) failed: errno 71 Protocol error");
         eq("first read", s.scan(a, 8968, null).faults, 2);
-        eq("since = last - 5 s", s.since(), ms("12-06 12:10:28.176  8968  9038 W x: y") - FaultScanner.OVERLAP_MS);
+        eq("since = the high-water mark (logcat -T is inclusive)", s.since(), ms("12-06 12:10:28.176  8968  9038 W x: y"));
         eq("same read again", s.scan(a, 8968, null).faults, 0);
         List<String> b = new ArrayList<>(a.subList(1, 3));
         b.add(tt(GSL_CMD));
@@ -138,6 +140,86 @@ public final class FaultScannerTest {
         int total = 0;
         for (int i = 0; i < 20; i++) total += u.scan(lines(GSL, GSL_CMD), 8968, null).faults;
         eq("20 rereads", total, 2);
+    }
+
+    static String at(String line, String time) {
+        return line.replace(line.substring(6, 18), time);
+    }
+
+    /**
+     * Review HIGH 4: a fault, then more ordinary lines than afcc7ff's 512-key FIFO in the same second,
+     * then an overlapping reread of all of it. afcc7ff counted the fault again (its key was evicted).
+     */
+    static void burst() {
+        FaultScanner s = new FaultScanner(UID, 0);
+        List<String> first = new ArrayList<>();
+        first.add(tt(GSL));
+        for (int i = 0; i < 700; i++) {
+            String t = String.format("12:10:24.%03d", 885 + i / 8);
+            first.add(tt(at("12-06 12:10:24.884  8968  9100 I chromium: [INFO:CONSOLE(1)] \"tick " + i + "\"", t)));
+        }
+        eq("burst: first read", s.scan(first, 8968, null).faults, 1);
+        // The next read starts at the high-water mark but the kernel buffer returns everything again
+        // (as after a failed read with an older -T), plus one new fault.
+        List<String> again = new ArrayList<>(first);
+        again.add(tt(GSL_CMD));
+        FaultScanner.Batch b = s.scan(again, 8968, null);
+        eq("burst: reread counts only the new fault", b.faults, 1);
+        eq("burst: reread kinds", b.kinds.toString(), "[gsl_proto]");
+        eq("burst: reread lines", b.lines, 1);
+        // Two distinct lines in the very same millisecond (other tid) are both counted, once.
+        FaultScanner t = new FaultScanner(UID, 0);
+        List<String> same = lines(GSL, GSL.replace("  8968  9038 ", "  8968  9039 "));
+        eq("same ms, two threads", t.scan(same, 8968, null).faults, 2);
+        eq("same ms, reread", t.scan(same, 8968, null).faults, 0);
+        // Thousands of rereads of a long tail never inflate the count.
+        FaultScanner u = new FaultScanner(UID, 0);
+        int total = 0;
+        for (int i = 0; i < 5; i++) total += u.scan(again, 8968, null).faults;
+        eq("burst: 5 full rereads", total, 2);
+    }
+
+    /** Review HIGH 5: only faults logged inside the actionable window count; older ones are stale. */
+    static void age() {
+        long gsl = ms(GSL);
+        // actionableFrom: the window, and never before the screen became eligible.
+        long wall = gsl + 10_000, up = 900_000;
+        eq("window", FaultScanner.actionableFrom(wall, up, 0, 45_000), wall - 45_000);
+        eq("eligible recently", FaultScanner.actionableFrom(wall, up, up - 5_000, 45_000), wall - 5_000);
+        eq("not eligible", FaultScanner.actionableFrom(wall, up, -1, 45_000), Long.MAX_VALUE);
+        eq("eligible in the future (clock bug)", FaultScanner.actionableFrom(wall, up, up + 1, 45_000), Long.MAX_VALUE);
+
+        // Collector recovers after failed reads: three cycles return nothing (timeouts), then one read
+        // returns the 2-minute backlog plus a fresh fault. The backlog is stale, the fresh one counts,
+        // and the read after that is normal.
+        FaultScanner s = new FaultScanner(UID, 0);
+        for (int i = 0; i < 3; i++) eq("failed read " + i, s.scan(new ArrayList<String>(), 8968, null, 0).faults, 0);
+        long now = ms(GSL_CMD) + 2_000; // 12:28:12.964
+        List<String> backlog = lines(GSL, at(GSL, "12:27:00.000"), GSL_CMD);
+        FaultScanner.Batch b = s.scan(backlog, 8968, null, FaultScanner.actionableFrom(now, 1_000_000, 0, 45_000));
+        eq("backlog: fresh fault counts", b.faults, 1);
+        eq("backlog: old faults stale", b.stale, 2);
+        List<String> next = new ArrayList<>(backlog);
+        next.add(tt(at(GSL, "12:28:40.000")));
+        FaultScanner.Batch n = s.scan(next, 8968, null, FaultScanner.actionableFrom(now + 30_000, 1_030_000, 0, 45_000));
+        eq("after recovery: only the new line", n.faults, 1);
+        eq("after recovery: nothing stale again", n.stale, 0);
+
+        // Faults logged while the screen was off, then a healthy wake: eligible since the wake, so the
+        // off-time faults are stale even though they are inside the 45 s window.
+        FaultScanner w = new FaultScanner(UID, 0);
+        long wake = ms(GSL) + 20_000;            // screen on 20 s after the fault
+        long read = wake + 10_000;               // first read 10 s after the wake
+        long upRead = 5_000_000, upWake = upRead - 10_000;
+        FaultScanner.Batch wb = w.scan(lines(GSL, GSL_SNAP, at(GSL, "12:10:30.000")), 8968, null,
+                FaultScanner.actionableFrom(read, upRead, upWake, 45_000));
+        eq("off-time faults don't count", wb.faults, 0);
+        eq("off-time faults are stale", wb.stale, 2);
+        // While the screen is off nothing is actionable at all.
+        FaultScanner x = new FaultScanner(UID, 0);
+        FaultScanner.Batch xb = x.scan(lines(GSL), 8968, null, FaultScanner.actionableFrom(read, upRead, -1, 45_000));
+        eq("screen off: stale", xb.stale, 1);
+        eq("screen off: not counted", xb.faults, 0);
     }
 
     static final String[] TOMB_GPU = {

@@ -39,7 +39,7 @@ EOF
   --min-sdk-version 28 --target-sdk-version 28 --version-code "$VERSION_CODE" --version-name "$VERSION_NAME"
 # Unit tests for the pure-Java classes (plain JVM; no Android APIs). Failure fails the build.
 rm -rf out/test && mkdir -p out/test
-PURE="RunMarker TimeZoneCheck ListenTarget ListenLiveness ListenHold AssistantMessage PcmQueue AssistantSwitch RemoteSignin WallBridge RenderCrypto FaultScanner StallPolicy RenderClient"
+PURE="RunMarker TimeZoneCheck ListenTarget ListenLiveness ListenHold AssistantMessage PcmQueue AssistantSwitch RemoteSignin WallBridge RenderCrypto FaultScanner StallPolicy RenderClient LogReader"
 javac -nowarn -d out/test $(for c in $PURE; do echo src/com/blackdiamondlodge/display/$c.java; done) $(find test -name '*.java')
 # Every test/**/*Test.java is run, so a new test can't be left out.
 tests=$(cd test && find . -name '*Test.java' | sed 's#^\./##; s#\.java$##; s#/#.#g' | sort)

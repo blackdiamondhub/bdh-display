@@ -197,18 +197,35 @@ crash or hang and under memory pressure.
 ## Frozen screens (1.19)
 
 - **Render telemetry.** Every 30 s the `render-tx` thread reads this app's own native log lines
-  (`logcat -v threadtime -v epoch -v uid`, no READ_LOGS) and counts graphics faults by an
-  allowlist of tags (`Adreno-GSL`, `libEGL`, `OpenGLRenderer`, `SurfaceComposerClient`,
-  `ComposerService`, and GPU-thread tombstones; never WebView or console lines). It then sends one
-  signed sample to the hub (`/wall-screens/device/render/`). The key is agreed once with ECDH P-256
-  using the screen's remote sign-in credential and is never sent. Each sample is HMAC-signed and
-  echoes the `hub_nonce` from the last verified reply. Only a verified reply can change the cached
-  "Restart frozen screens" setting.
+  (`logcat -v threadtime -v epoch -v uid`, no READ_LOGS; at most 3 s and 512 KB per read, a hung
+  `logcat` is killed) and counts graphics faults by an allowlist of tags (`Adreno-GSL`, `libEGL`,
+  `OpenGLRenderer`, `SurfaceComposerClient`, `ComposerService`, and GPU-thread tombstones; never
+  WebView or console lines). Rereads are deduplicated with a high-water mark on the logcat time.
+  A fault counts only if it was logged in the last 45 s and while the screen was on and the kiosk in
+  front; older lines (a backlog after failed reads, lines from while the screen was off) are shown as
+  `faults_stale` in `/status` and never sent as faults. Then one signed sample goes to the hub
+  (`/wall-screens/device/render/`). The key is agreed once with ECDH P-256 using the screen's remote
+  sign-in credential and is never sent. Each sample is HMAC-signed and echoes the `hub_nonce` from
+  the last verified reply. Nothing is sent if the key or the sequence number can't be stored.
 - **Stall watchdog.** The `stall-wd` thread pings the main looper. If it has been silent for 30 s
-  while the screen is on and visible, the process is killed so that Connect starts a fresh one.
-  Limits: a 60 s wake grace, a process at least 60 s old, no renderer recovery in the last 60 s,
-  the setting on, and at most 3 kills an hour per boot. Each kill is reserved in prefs before it
-  happens, and there is no kill if that write fails.
-- `/status` → `render` shows the post result, key and nonce state, the watchdog decision,
-  `main_stall_s`, `frame_age_s`, `log_ok`, fault counts and the last sample.
-  `lifetime.ui_stalls` counts watchdog kills.
+  while the screen is on and the kiosk is in front (started, resumed and focused, all tracked as
+  events, so an off-then-on between two polls or an overlay still counts), the process is killed so
+  that Connect starts a fresh one. Every screen, focus or lifecycle change and every suspend cancels
+  the outstanding ping and restarts a 60 s grace. Other limits: a process at least 60 s old, no
+  renderer recovery in the last 60 s, and at most 3 kills an hour per boot. Each kill is reserved in
+  prefs first (no kill if that write fails); after the write the screen is read again and the kill
+  goes ahead only if the very same ping is still unanswered and nothing changed.
+- **The kill needs the hub's go-ahead.** It runs only if the latest reply was signed by the hub,
+  said `restart_frozen: true` ("Restart frozen screens" in Settings → Display) and was sent at most
+  120 s ago. No reply, an unsigned or failed reply, or a hub without the render endpoint means no
+  kill; the watchdog then only counts `would_kills` and logs them. The setting is never stored on
+  the screen.
+- **Recovery if the app doesn't come back.** Whether Connect relaunches the app after this kill is
+  still to be checked on the device. Mercer Island's AppDaemon `unifi_screen_watchdog` PoE-cycles a
+  screen whose hub heartbeat is stale for 5 minutes. Sun Peaks has no automatic recovery: a dead app
+  stays dead until `connect.ps1 launch -Site bdl` or a reboot. Keep "Restart frozen screens" off at a
+  site until that on-device check passes.
+- `/status` → `render` shows the post result (HTTP status and the hub's error code only, never reply
+  text), key and nonce state, the effective `restart_frozen`, the watchdog decision, `would_kills`,
+  `main_stall_s`, `frame_age_s`, `log_ok`, `log_status`, fault counts (`faults_seen`,
+  `faults_stale`) and the last sample. `lifetime.ui_stalls` counts watchdog kills.

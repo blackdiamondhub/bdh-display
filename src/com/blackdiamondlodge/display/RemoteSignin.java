@@ -46,8 +46,8 @@ final class RemoteSignin {
     interface Store {
         String get(String key);
 
-        /** Writes all of them at once; a null value removes the key. */
-        void put(Map<String, String> values);
+        /** Writes all of them at once (durably); a null value removes the key. False if the write failed. */
+        boolean put(Map<String, String> values);
     }
 
     /** The WebView's cookie jar (CookieManager). */

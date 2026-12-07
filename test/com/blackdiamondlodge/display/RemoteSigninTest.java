@@ -27,10 +27,11 @@ public final class RemoteSigninTest {
     static final class Prefs implements RemoteSignin.Store {
         final Map<String, String> m = new HashMap<>();
         public String get(String k) { return m.get(k); }
-        public void put(Map<String, String> v) {
+        public boolean put(Map<String, String> v) {
             for (Map.Entry<String, String> e : v.entrySet()) {
                 if (e.getValue() == null) m.remove(e.getKey()); else m.put(e.getKey(), e.getValue());
             }
+            return true;
         }
     }
 

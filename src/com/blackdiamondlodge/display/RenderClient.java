@@ -26,9 +26,15 @@ import java.util.regex.Pattern;
  *   before the request and kept until a valid reply arrives, so a lost reply is retried with the same
  *   public key and ends in the same key (the hub answers a repeat with the same public key).</li>
  *   <li><b>Seq.</b> Per kernel boot, stored before each send, so a restarted process never reuses one.</li>
- *   <li><b>Reply.</b> Used only when its {@code X-BDH-Sig} verifies: then {@code restart_frozen} is
- *   cached and its {@code hub_nonce} is echoed by the next sample (the hub's freshness proof). An
- *   unsigned or bad reply changes nothing.</li>
+ *   <li><b>Reply.</b> Used only when its {@code X-BDH-Sig} verifies: then its {@code hub_nonce} is
+ *   echoed by the next sample (the hub's freshness proof) and its {@code restart_frozen} is remembered
+ *   in memory with the uptime of the send. {@link #restartFrozen(long)} is true only for a verified
+ *   {@code true} at most {@link #REPLY_FRESH_MS} old: no reply, an unsigned or bad reply, an error, a
+ *   hub without the endpoint, or a new process all mean "off". It is never persisted.</li>
+ *   <li><b>Storage.</b> Every write is a {@code commit()} whose result is checked: if the key pair, the
+ *   key or the next seq can't be stored, nothing is sent ({@code store_failed}).</li>
+ *   <li><b>Status text.</b> {@link #last()} is built only from fixed words, HTTP status codes and the
+ *   hub's allowlisted error codes ({@link #ERRORS}); any other reply text shows as {@code other}.</li>
  * </ul>
  */
 final class RenderClient {
@@ -38,11 +44,17 @@ final class RenderClient {
     static final Pattern BOOT = Pattern.compile("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
     /** After the hub says it has no key for us, try a fresh agreement at most this often. */
     static final long REKEY_EVERY_MS = 10 * 60_000;
+    /** A verified restart_frozen=true allows a kill for this long after its send (the hub's nonce window). */
+    static final long REPLY_FRESH_MS = 120_000;
+    /** The hub's protocol error codes that /status may show; anything else is "other". */
+    static final Set<String> ERRORS = new java.util.HashSet<>(java.util.Arrays.asList(
+            "bad_key", "key_set", "no_vault", "too_big", "no_auth", "no_key", "schema", "bad_sig", "clock",
+            "retired_boot", "replay", "unknown_screen", "bad", "forbidden"));
 
     // prefs keys
     static final String K_KEY = "render_key", K_KEY_FOR = "render_key_for",
             K_PEND_PRIV = "render_pend_priv", K_PEND_PUB = "render_pend_pub", K_PEND_FOR = "render_pend_for",
-            K_SEQ = "render_seq", K_SEQ_BOOT = "render_seq_boot", K_RESTART = "restart_frozen";
+            K_SEQ = "render_seq", K_SEQ_BOOT = "render_seq_boot";
 
     interface Http {
         Reply post(String url, Map<String, String> headers, byte[] body) throws IOException;
@@ -87,6 +99,9 @@ final class RenderClient {
     private volatile String lastBody;
     private boolean hubLostKey;
     private long lastRekey = Long.MIN_VALUE / 2;
+    /** The last verified reply's restart_frozen and the uptime its request was sent at (memory only). */
+    private volatile boolean verifiedRestart;
+    private volatile long verifiedAt = Long.MIN_VALUE / 2;
 
     RenderClient(RemoteSignin.Store store, Http http, SecureRandom random) {
         this.store = store;
@@ -94,9 +109,25 @@ final class RenderClient {
         this.random = random;
     }
 
-    /** The cached "Restart frozen screens" setting (verified replies only); on until the hub says off. */
-    boolean restartFrozen() {
-        return !"0".equals(store.get(K_RESTART));
+    /**
+     * The hub's "Restart frozen screens", as the kill path may use it at uptime {@code now}: true only
+     * when the latest reply was verified, said true, and was sent at most {@link #REPLY_FRESH_MS} ago.
+     */
+    boolean restartFrozen(long now) {
+        return verifiedRestart && now >= verifiedAt && now - verifiedAt <= REPLY_FRESH_MS;
+    }
+
+    /** Any outcome other than a verified reply: the kill path is off until the next one. */
+    private String fail(String why) {
+        verifiedRestart = false;
+        return last = why;
+    }
+
+    /** An allowlisted hub error code, or "other" (never free text from a reply). */
+    static String code(String err) {
+        if (err == null) return null;
+        String e = "unknown screen".equals(err) ? "unknown_screen" : err;
+        return ERRORS.contains(e) ? e : "other";
     }
 
     String nonce() { return nonce; }
@@ -126,14 +157,14 @@ final class RenderClient {
      */
     String ensureKey(String origin, String credential, long now) {
         String id = screenId(credential);
-        if (origin == null || id == null) return last = "not_enrolled";
+        if (origin == null || id == null) return fail("not_enrolled");
         if (hasKey(id) && !(hubLostKey && now - lastRekey >= REKEY_EVERY_MS)) return "ok";
         if (!hasKey(id) && store.get(K_KEY) != null) {
             // Enrolled again (another screen id): the old key belongs to a screen the hub forgot.
             Map<String, String> m = new HashMap<>();
             m.put(K_KEY, null);
             m.put(K_KEY_FOR, null);
-            store.put(m);
+            if (!store.put(m)) return fail("store_failed");
             nonce = null;
         }
         boolean rekey = hasKey(id);
@@ -152,7 +183,8 @@ final class RenderClient {
                 m.put(K_PEND_PRIV, RenderCrypto.b64url(priv.getEncoded()));
                 m.put(K_PEND_PUB, RenderCrypto.b64url(pub));
                 m.put(K_PEND_FOR, id);
-                store.put(m); // before the request: a lost reply must retry with this same pair
+                // Before the request: a lost reply must retry with this same pair. Not stored, not sent.
+                if (!store.put(m)) return fail("store_failed");
             }
             Map<String, String> h = new HashMap<>();
             h.put("Authorization", credential);
@@ -162,7 +194,7 @@ final class RenderClient {
             String body = r.text();
             if (r.status == 200 && RemoteSignin.jsonTrue(body, "ok")) {
                 PublicKey hub = RenderCrypto.decodePoint(RenderCrypto.unb64url(RemoteSignin.jsonString(body, "pub")));
-                if (hub == null) return last = "key: bad hub key";
+                if (hub == null) return fail("key: bad_hub_key");
                 byte[] hubPub = RenderCrypto.encodePoint(hub);
                 byte[] k = RenderCrypto.derive(priv, hub, id, pub, hubPub);
                 Map<String, String> m = new HashMap<>();
@@ -171,7 +203,7 @@ final class RenderClient {
                 m.put(K_PEND_PRIV, null);
                 m.put(K_PEND_PUB, null);
                 m.put(K_PEND_FOR, null);
-                store.put(m);
+                if (!store.put(m)) return fail("store_failed"); // the pending pair (if kept) retries
                 nonce = null;
                 hubLostKey = false;
                 return last = "ok";
@@ -179,15 +211,15 @@ final class RenderClient {
             String err = RemoteSignin.jsonString(body, "error");
             // A rekey that the hub refuses (it still has our key after all) keeps the current key.
             if (rekey && r.status == 409) hubLostKey = false;
-            return last = "key: " + r.status + (err == null ? "" : " " + clean(err));
+            return fail("key: " + r.status + (err == null ? "" : " " + code(err)));
         } catch (Exception e) {
-            return last = "key: " + e.getClass().getSimpleName();
+            return fail("key: " + e.getClass().getSimpleName());
         }
     }
 
     // ---- Samples ---------------------------------------------------------------------
 
-    /** The next seq for {@code boot}, stored before it is used. */
+    /** The next seq for {@code boot}, stored before it is used; -1 if it can't be stored. */
     long nextSeq(String boot) {
         long seq = 1;
         if (boot.equals(store.get(K_SEQ_BOOT))) {
@@ -199,8 +231,7 @@ final class RenderClient {
         Map<String, String> m = new HashMap<>();
         m.put(K_SEQ_BOOT, boot);
         m.put(K_SEQ, String.valueOf(seq));
-        store.put(m);
-        return seq;
+        return store.put(m) ? seq : -1;
     }
 
     /** The v1 body, keys in a fixed order (the hub checks the exact key set and the types). */
@@ -237,12 +268,13 @@ final class RenderClient {
     String send(String origin, String credential, Sample s, long nowUptime, long nowEpochS) {
         String id = screenId(credential);
         byte[] key = key();
-        if (origin == null || id == null) return last = "not_enrolled";
-        if (key == null || !id.equals(store.get(K_KEY_FOR))) return last = "no_key";
-        if (s.bootId == null || !BOOT.matcher(s.bootId).matches()) return last = "no_boot_id";
+        if (origin == null || id == null) return fail("not_enrolled");
+        if (key == null || !id.equals(store.get(K_KEY_FOR))) return fail("no_key");
+        if (s.bootId == null || !BOOT.matcher(s.bootId).matches()) return fail("no_boot_id");
         long age = nowUptime - s.measuredAt;
-        if (age < 0 || age > 60_000) return last = "stale_measurement";
+        if (age < 0 || age > 60_000) return fail("stale_measurement");
         long seq = nextSeq(s.bootId);
+        if (seq < 0) return fail("store_failed");
         String hubNonce = nonce;
         byte[] body = body(s, seq, nowEpochS, hubNonce, age).getBytes(StandardCharsets.UTF_8);
         lastBody = new String(body, StandardCharsets.UTF_8);
@@ -254,29 +286,23 @@ final class RenderClient {
         try {
             r = http.post(origin + SAMPLE_PATH, h, body);
         } catch (Exception e) {
-            return last = "send: " + e.getClass().getSimpleName();
+            return fail("send: " + e.getClass().getSimpleName());
         }
         String text = r.text();
         if (r.status != 200) {
             String err = RemoteSignin.jsonString(text, "error");
             if (r.status == 401 && "no_key".equals(err)) hubLostKey = true;
-            return last = r.status + (err == null ? "" : " " + clean(err));
+            return fail(r.status + (err == null ? "" : " " + code(err)));
         }
         String sig = r.headers.get("x-bdh-sig");
         if (!RenderCrypto.macEquals(sig, RenderCrypto.responseMac(key, s.bootId, seq, r.body))) {
-            return last = "unsigned_reply";
+            return fail("unsigned_reply");
         }
-        Map<String, String> m = new HashMap<>();
-        m.put(K_RESTART, RemoteSignin.jsonTrue(text, "restart_frozen") ? "1" : "0");
-        store.put(m);
+        verifiedRestart = RemoteSignin.jsonTrue(text, "restart_frozen");
+        verifiedAt = nowUptime;
         String n = RemoteSignin.jsonString(text, "hub_nonce");
         nonce = n != null && NONCE.matcher(n).matches() ? n : null;
         return last = "ok";
-    }
-
-    private static String clean(String s) {
-        String c = s.replaceAll("[^A-Za-z0-9 _-]", "");
-        return c.length() > 40 ? c.substring(0, 40) : c;
     }
 
     // ---- HTTP ------------------------------------------------------------------------

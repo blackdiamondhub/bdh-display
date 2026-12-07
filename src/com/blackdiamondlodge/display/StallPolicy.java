@@ -1,53 +1,125 @@
 package com.blackdiamondlodge.display;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.function.BooleanSupplier;
 
 /**
  * Decides when a frozen UI (main looper silent) is bad enough to kill this process so Connect starts
- * a fresh one. Pure: the {@code stall-wd} thread feeds it the clock and the screen state and acts on
- * {@link #decide}. All times are {@code SystemClock.uptimeMillis()}, which stops in deep sleep, so a
- * suspend never looks like a stall.
+ * a fresh one. Pure: the {@code stall-wd} thread feeds it the clock and acts on {@link #decide}; the
+ * activity callbacks and the display/screen listeners feed it {@link #event}s. All times are
+ * {@code SystemClock.uptimeMillis()}, which stops in deep sleep, so a suspend never looks like a stall.
  *
- * <p>Screen state: every change of {@code screenOn} or {@code visible} (including to or from unknown)
- * starts a new generation. That invalidates the outstanding ping and restarts the wake grace, so a
- * watchdog that runs before the main looper after wake can't count the sleep as a stall.
+ * <p>Eligibility (all must be {@code TRUE}; any {@code null} is unknown, never eligible):
+ * <ul>
+ *   <li>{@link #INTERACTIVE}: {@code PowerManager.isInteractive} / screen on-off broadcasts;</li>
+ *   <li>{@link #DISPLAY}: the default display is {@code STATE_ON} (DisplayListener);</li>
+ *   <li>{@link #STARTED}, {@link #RESUMED}: the activity is started and resumed (an overlay pauses it);</li>
+ *   <li>{@link #FOCUS}: the kiosk window has input focus (nothing on top of it).</li>
+ * </ul>
+ * Every change of any input is delivered as its own event (listeners and lifecycle callbacks, not only
+ * the watchdog's poll), so an off-then-on that happens entirely between two polls still counts. Each
+ * change starts a new generation: the outstanding ping is cancelled and the wake grace restarts, so a
+ * watchdog that runs before the main looper after wake can't count the sleep as a stall. The poll
+ * also passes the time spent in suspend ({@code elapsedRealtime - uptimeMillis}); if it grew, the
+ * device slept, which is a change as well.
  *
- * <p>The kill cap is a ledger of kill times for the current boot ({@code boot_id}), stored by the
- * caller with {@code commit()} before it kills: {@link #reserve} returns the new ledger, and the
- * caller must not kill if the write fails.
+ * <p>The kill is two-phase ({@link #killPath}): {@link #decide} arms it for the current ping, the
+ * caller reserves it in the durable ledger ({@code commit()}), the screen state is read again, and
+ * {@link #confirm} checks that the same ping is still unanswered, nothing changed and the hub
+ * setting is still on. Only then the process is killed. A reservation whose confirm fails is not
+ * taken back: it costs a cap slot, never an extra kill.
  */
 final class StallPolicy {
     static final long STALL_MS = 30_000, GRACE_MS = 60_000, MIN_AGE_MS = 60_000, RECOVERY_QUIET_MS = 60_000,
             CAP_WINDOW_MS = 60 * 60_000;
+    /** More suspend time than this between two polls counts as a sleep/wake. */
+    static final long SLEEP_JUMP_MS = 1_000;
     static final int CAP = 3;
 
-    static final String KILL = "kill", OK = "ok", OFF = "screen_off", UNKNOWN = "screen_unknown",
-            GRACE = "wake_grace", YOUNG = "process_young", RECOVERING = "renderer_recovery",
-            SETTING_OFF = "setting_off", CAPPED = "capped", NO_BOOT = "no_boot_id", STALLED = "stalled";
+    static final String INTERACTIVE = "interactive", DISPLAY = "display", STARTED = "started",
+            RESUMED = "resumed", FOCUS = "focus";
+    private static final String[] INPUTS = {INTERACTIVE, DISPLAY, STARTED, RESUMED, FOCUS};
 
-    private Boolean on, visible;
-    private boolean seenState;
-    private long gen, graceFrom;
+    static final String KILL = "kill", OK = "ok", OFF = "screen_off", HIDDEN = "not_in_front", UNKNOWN = "screen_unknown",
+            GRACE = "wake_grace", YOUNG = "process_young", RECOVERING = "renderer_recovery",
+            SETTING_OFF = "would_kill_setting_off", CAPPED = "capped", NO_BOOT = "no_boot_id",
+            RESERVE_FAILED = "reserve_failed", ABORTED = "aborted_after_reserve";
+
+    private final Map<String, Boolean> state = new HashMap<>();
+    private long gen, graceFrom, sleepMs = -1;
     private long pingGen = -1, pingSent, pingToken, pongToken = -1;
     private long tokens;
+    /** The ping a KILL decision was made for (gen, token), or -1. */
+    private long armedGen = -1, armedToken = -1;
 
-    /** Feed the current screen state; returns the generation. */
-    synchronized long observe(long now, Boolean screenOn, Boolean isVisible) {
-        if (!seenState || !same(screenOn, on) || !same(isVisible, visible)) {
-            seenState = true;
-            on = screenOn;
-            visible = isVisible;
-            gen++;
-            graceFrom = now;
-            pingGen = -1; // the outstanding ping belonged to the old state
+    /** One input changed (or was re-reported). Returns the generation. */
+    synchronized long event(long now, String input, Boolean value) {
+        if (!state.containsKey(input) || !same(state.get(input), value)) {
+            state.put(input, value);
+            bump(now);
         }
         return gen;
+    }
+
+    /**
+     * The watchdog's poll: the polled inputs, plus the device's total suspend time so far
+     * ({@code elapsedRealtime - uptimeMillis}, or -1 if unknown). A suspend since the last poll is a change.
+     */
+    synchronized long poll(long now, Boolean interactive, Boolean display, long suspendMs) {
+        if (suspendMs >= 0) {
+            if (sleepMs >= 0 && suspendMs - sleepMs > SLEEP_JUMP_MS) bump(now);
+            sleepMs = suspendMs;
+        }
+        event(now, INTERACTIVE, interactive);
+        event(now, DISPLAY, display);
+        return gen;
+    }
+
+    private void bump(long now) {
+        gen++;
+        graceFrom = now;
+        pingGen = -1; // the outstanding ping belonged to the old state
+        armedGen = -1;
     }
 
     private static boolean same(Boolean a, Boolean b) {
         return a == null ? b == null : a.equals(b);
     }
+
+    /** TRUE when every input is TRUE, FALSE when one is FALSE (and none unknown), null when any is unknown. */
+    synchronized Boolean eligible() {
+        boolean all = true;
+        for (String k : INPUTS) {
+            Boolean v = state.get(k);
+            if (v == null) return null;
+            all &= v;
+        }
+        return all;
+    }
+
+    /** Screen on (interactive and display on), for telemetry; null if unknown. */
+    synchronized Boolean screenOn() {
+        Boolean i = state.get(INTERACTIVE), d = state.get(DISPLAY);
+        if (Boolean.FALSE.equals(i) || Boolean.FALSE.equals(d)) return false;
+        return i == null || d == null ? null : true;
+    }
+
+    /** The kiosk is in front (started, resumed, focused), for telemetry; null if unknown. */
+    synchronized Boolean inFront() {
+        Boolean s = state.get(STARTED), r = state.get(RESUMED), f = state.get(FOCUS);
+        if (Boolean.FALSE.equals(s) || Boolean.FALSE.equals(r) || Boolean.FALSE.equals(f)) return false;
+        return s == null || r == null || f == null ? null : true;
+    }
+
+    /** Uptime since which the screen has been continuously eligible, or -1 if it isn't now. */
+    synchronized long eligibleSince() {
+        return Boolean.TRUE.equals(eligible()) ? graceFrom : -1;
+    }
+
+    synchronized long generation() { return gen; }
 
     /** A new ping token to post to the main looper, or -1 if one is still outstanding in this generation. */
     synchronized long ping(long now) {
@@ -72,22 +144,65 @@ final class StallPolicy {
     /**
      * @param processStart uptime when this process started
      * @param lastRecovery uptime of the last renderer recovery (recreate), or -1
-     * @param restartFrozen the hub's "Restart frozen screens" setting (cached; default on)
+     * @param restartFrozen the hub's "Restart frozen screens" from a fresh verified reply (else false)
      * @param bootId the kernel boot id; null or empty means "don't kill"
      * @param ledgerBoot / ledger the stored kill times and the boot they belong to
      */
     synchronized String decide(long now, long processStart, long lastRecovery, boolean restartFrozen,
                                String bootId, String ledgerBoot, List<Long> ledger) {
-        if (on == null || visible == null) return UNKNOWN;
-        if (!on || !visible) return OFF;
-        if (now - graceFrom < GRACE_MS) return GRACE;
-        long stall = stallMs(now);
-        if (stall < STALL_MS) return OK;
+        armedGen = -1;
+        String why = gate(now);
+        if (why != null) return why;
         if (now - processStart < MIN_AGE_MS) return YOUNG;
         if (lastRecovery >= 0 && now - lastRecovery < RECOVERY_QUIET_MS) return RECOVERING;
         if (!restartFrozen) return SETTING_OFF;
         if (bootId == null || bootId.isEmpty()) return NO_BOOT;
         if (recent(now, bootId, ledgerBoot, ledger).size() >= CAP) return CAPPED;
+        armedGen = gen;
+        armedToken = pingToken;
+        return KILL;
+    }
+
+    /** Screen and stall gates (null = stalled on an eligible screen). */
+    private String gate(long now) {
+        Boolean e = eligible();
+        if (e == null) return UNKNOWN;
+        if (!e) return Boolean.FALSE.equals(screenOn()) ? OFF : HIDDEN;
+        if (now - graceFrom < GRACE_MS) return GRACE;
+        return stallMs(now) < STALL_MS ? OK : null;
+    }
+
+    /**
+     * After the reservation: the KILL decision still holds for the very same ping. Nothing changed
+     * (same generation, so no screen, focus or lifecycle event and no suspend), the ping is still
+     * unanswered and still the current one, and the hub setting is still on.
+     */
+    synchronized boolean confirm(long now, boolean restartFrozen) {
+        if (armedGen < 0 || armedGen != gen || armedToken != pingToken || pingGen != gen) return false;
+        if (pongToken == armedToken) return false;
+        return restartFrozen && gate(now) == null;
+    }
+
+    /** The screen inputs the kill path reads again after the reservation. */
+    interface Recheck {
+        /** Polls the screen state into the policy (as {@link #poll}). */
+        void run(StallPolicy p);
+    }
+
+    /**
+     * The kill path after a KILL decision: reserve durably, read the screen again, confirm, kill.
+     * Returns {@link #KILL} only when {@code kill} ran.
+     */
+    static String killPath(StallPolicy p, long now, String bootId, Ledger ledger, Recheck recheck,
+                           BooleanSupplier restartFrozen, java.util.function.LongSupplier clock, Runnable kill) {
+        if (!tryReserve(now, bootId, ledger)) return RESERVE_FAILED;
+        try {
+            recheck.run(p);
+        } catch (RuntimeException e) {
+            return ABORTED;
+        }
+        if (!p.confirm(clock.getAsLong(), restartFrozen.getAsBoolean())) return ABORTED;
+        kill.run();
         return KILL;
     }
 

@@ -9,11 +9,21 @@ public final class StallPolicyTest {
     private static int passed;
     static final String BOOT = "11111111-2222-4333-8444-555555555555";
     static final List<Long> NONE = new ArrayList<>();
+    static final long S = 1000;
 
-    /** A policy that has been on and visible since t=0 with the main looper answering. */
+    /** Sets every input: screen (interactive + display) and front (started + resumed + focus). */
+    static void set(StallPolicy p, long t, Boolean screen, Boolean front) {
+        p.event(t, StallPolicy.INTERACTIVE, screen);
+        p.event(t, StallPolicy.DISPLAY, screen);
+        p.event(t, StallPolicy.STARTED, front);
+        p.event(t, StallPolicy.RESUMED, front);
+        p.event(t, StallPolicy.FOCUS, front);
+    }
+
+    /** A policy that has been on and in front since {@code t} with the main looper answering. */
     static StallPolicy onSince(long t) {
         StallPolicy p = new StallPolicy();
-        p.observe(t, true, true);
+        set(p, t, true, true);
         return p;
     }
 
@@ -22,24 +32,47 @@ public final class StallPolicyTest {
     }
 
     public static void main(String[] args) {
-        long S = 1000;
+        screenState();
+        thresholds();
+        gates();
+        cap();
+        generations();
+        transitionsBetweenPolls();
+        foreground();
+        noFalseKills();
+        killPathRecheck();
+        System.out.println("StallPolicyTest: " + passed + " passed");
+    }
 
-        // Screen state.
-        StallPolicy u = new StallPolicy();
-        u.observe(0, null, true);
-        eq("unknown screen", decide(u, 500 * S), StallPolicy.UNKNOWN);
-        u.observe(0, true, null);
-        eq("unknown visibility", decide(u, 500 * S), StallPolicy.UNKNOWN);
+    static void screenState() {
+        StallPolicy fresh = new StallPolicy();
+        eq("nothing known yet", decide(fresh, 500 * S), StallPolicy.UNKNOWN);
+        for (String in : new String[]{StallPolicy.INTERACTIVE, StallPolicy.DISPLAY, StallPolicy.STARTED,
+                StallPolicy.RESUMED, StallPolicy.FOCUS}) {
+            StallPolicy u = onSince(0);
+            u.ping(100 * S);
+            u.event(101 * S, in, null);
+            eq("unknown " + in + " is not eligible", decide(u, 500 * S), StallPolicy.UNKNOWN);
+            eq("unknown " + in + " eligibleSince", u.eligibleSince(), -1L);
+        }
         StallPolicy off = new StallPolicy();
-        off.observe(0, false, true);
+        set(off, 0, false, true);
         off.ping(0);
         eq("screen off never kills", decide(off, 500 * S), StallPolicy.OFF);
+        eq("screen off", off.screenOn(), false);
+        StallPolicy dispOff = onSince(0);
+        dispOff.event(1, StallPolicy.DISPLAY, false);
+        dispOff.ping(2);
+        eq("display off (interactive) never kills", decide(dispOff, 500 * S), StallPolicy.OFF);
         StallPolicy hidden = new StallPolicy();
-        hidden.observe(0, true, false);
+        set(hidden, 0, true, false);
         hidden.ping(0);
-        eq("hidden never kills", decide(hidden, 500 * S), StallPolicy.OFF);
+        eq("not in front never kills", decide(hidden, 500 * S), StallPolicy.HIDDEN);
+        eq("not in front", hidden.inFront(), false);
+        eq("eligible since", onSince(7 * S).eligibleSince(), 7 * S);
+    }
 
-        // Thresholds.
+    static void thresholds() {
         StallPolicy p = onSince(0);
         eq("grace", decide(p, 59 * S), StallPolicy.GRACE);
         long tok = p.ping(100 * S);
@@ -55,8 +88,9 @@ public final class StallPolicyTest {
         p.pong(tok); // a stale pong doesn't answer the new ping
         eq("stale pong ignored", p.stallMs(180 * S), 40_000L);
         p.pong(tok2);
+    }
 
-        // Other gates.
+    static void gates() {
         StallPolicy q = onSince(0);
         q.ping(100 * S);
         eq("process young", q.decide(140 * S, 100 * S, -1, true, BOOT, BOOT, NONE), StallPolicy.YOUNG);
@@ -65,8 +99,11 @@ public final class StallPolicyTest {
         eq("setting off", q.decide(140 * S, 0, -1, false, BOOT, BOOT, NONE), StallPolicy.SETTING_OFF);
         eq("boot id unreadable", q.decide(140 * S, 0, -1, true, "", BOOT, NONE), StallPolicy.NO_BOOT);
         eq("boot id null", q.decide(140 * S, 0, -1, true, null, BOOT, NONE), StallPolicy.NO_BOOT);
+    }
 
-        // Cap: 3 per rolling hour per boot, kept in a ledger that outlives the process.
+    static void cap() {
+        StallPolicy q = onSince(0);
+        q.ping(100 * S);
         List<Long> three = Arrays.asList(10 * S, 50 * S, 120 * S);
         eq("capped", q.decide(140 * S, 0, -1, true, BOOT, BOOT, three), StallPolicy.CAPPED);
         eq("another boot's ledger doesn't count", q.decide(140 * S, 0, -1, true, BOOT, "other", three), StallPolicy.KILL);
@@ -91,7 +128,6 @@ public final class StallPolicyTest {
         eq("ledger round trip", StallPolicy.decode(StallPolicy.encode(ledger.times)), ledger.times);
         eq("ledger garbage", StallPolicy.decode("1,x,,3").toString(), "[1, 3]");
 
-        // The reservation must be durable: a failed write means no kill.
         Mem broken = new Mem();
         broken.fail = true;
         eq("failed commit", StallPolicy.tryReserve(500 * S, BOOT, broken), false);
@@ -104,63 +140,222 @@ public final class StallPolicyTest {
         other.times = new ArrayList<>(Arrays.asList(1L, 2L, 3L));
         StallPolicy.tryReserve(500 * S, BOOT, other);
         eq("new boot starts a new ledger", other.times.toString(), "[" + 500 * S + "]");
+    }
 
-        // Generations: a screen change invalidates the outstanding ping and restarts the grace.
+    static void generations() {
         StallPolicy g = onSince(0);
         g.ping(100 * S);
-        g.observe(110 * S, false, true); // screen off
+        g.event(110 * S, StallPolicy.DISPLAY, false);
         eq("ping invalidated", g.stallMs(120 * S), -1L);
-        g.observe(200 * S, true, true); // on again
+        g.event(200 * S, StallPolicy.DISPLAY, true);
         eq("grace restarts on wake", decide(g, 230 * S), StallPolicy.GRACE);
         eq("no ping yet in the new generation", g.stallMs(230 * S), -1L);
         eq("no ping, no kill after grace", decide(g, 270 * S), StallPolicy.OK);
         g.ping(260 * S);
         eq("new generation stall counted from its own ping", decide(g, 289 * S), StallPolicy.OK);
         eq("new generation stall", decide(g, 290 * S), StallPolicy.KILL);
-        // Visibility changes count too.
-        StallPolicy v = onSince(0);
-        v.ping(100 * S);
-        v.observe(101 * S, true, false);
-        v.observe(102 * S, true, true);
-        eq("visibility flip restarts grace", decide(v, 140 * S), StallPolicy.GRACE);
-        // Unknown in between is a change as well.
-        StallPolicy n = onSince(0);
-        n.ping(100 * S);
-        n.observe(101 * S, null, true);
-        n.observe(102 * S, true, true);
-        eq("unknown flip restarts grace", decide(n, 140 * S), StallPolicy.GRACE);
 
-        // The watchdog runs before the main looper after wake: the ping sent before sleep is old
-        // (uptime stops in sleep, but even with a gap), the screen reports on again, the main looper
-        // hasn't run yet. No kill: the wake is a new generation with its own grace.
+        // The watchdog runs before the main looper after wake: the ping sent before sleep is never
+        // answered, the screen reports on again, the main looper hasn't run yet. No kill.
         StallPolicy w = onSince(0);
-        w.ping(100 * S); // sent just before the screen went off; never answered
-        w.observe(100 * S + 1, false, true);
-        w.observe(500 * S, true, true); // wake; watchdog thread first
+        w.ping(100 * S);
+        w.poll(100 * S + 1, false, false, 0);
+        w.poll(500 * S, true, true, 0);
         eq("after wake, before main looper", decide(w, 500 * S), StallPolicy.GRACE);
         eq("old ping not counted", w.stallMs(531 * S), -1L);
         long wt = w.ping(500 * S);
-        w.pong(wt); // main looper catches up
+        w.pong(wt);
         eq("after wake, main caught up", decide(w, 600 * S), StallPolicy.OK);
-        // Same screen state reported again is not a change.
+
+        // Same state reported again is not a change.
         StallPolicy same = onSince(0);
         long st = same.ping(100 * S);
-        same.observe(110 * S, true, true);
+        same.poll(110 * S, true, true, 0);
+        set(same, 111 * S, true, true);
         eq("same state keeps the ping", same.stallMs(130 * S), 30_000L);
         same.pong(st);
+    }
 
-        System.out.println("StallPolicyTest: " + passed + " passed");
+    /** Review HIGH 2: transitions the 2 s poll never sees must still restart the grace. */
+    static void transitionsBetweenPolls() {
+        // Off then on, both delivered by the display listener between two polls; the next poll sees "on"
+        // as before. (afcc7ff only compared poll results: same state, so the old ping killed.)
+        StallPolicy a = onSince(0);
+        a.poll(98 * S, true, true, 0);
+        a.ping(100 * S);
+        a.event(110 * S, StallPolicy.DISPLAY, false);
+        a.event(110 * S + 300, StallPolicy.DISPLAY, true);
+        a.poll(132 * S, true, true, 0);
+        eq("off-on between polls (display listener)", decide(a, 132 * S), StallPolicy.GRACE);
+        // The same through the screen on/off broadcasts.
+        StallPolicy b = onSince(0);
+        b.ping(100 * S);
+        b.event(110 * S, StallPolicy.INTERACTIVE, false);
+        b.event(111 * S, StallPolicy.INTERACTIVE, true);
+        b.poll(132 * S, true, true, 0);
+        eq("off-on between polls (screen broadcast)", decide(b, 132 * S), StallPolicy.GRACE);
+        // No listener event at all, but the device slept: suspend time jumped between two polls.
+        StallPolicy c = onSince(0);
+        c.poll(98 * S, true, true, 5 * S);
+        c.ping(100 * S);
+        c.poll(132 * S, true, true, 5 * S + 600 * S);
+        eq("suspend between polls", decide(c, 132 * S), StallPolicy.GRACE);
+        // A sub-second difference in the clocks is not a sleep.
+        StallPolicy d = onSince(0);
+        d.poll(98 * S, true, true, 5 * S);
+        d.ping(100 * S);
+        d.poll(130 * S, true, true, 5 * S + 400);
+        eq("clock jitter is not a sleep", decide(d, 130 * S), StallPolicy.KILL);
+    }
+
+    /** Review HIGH 2: foreground is started + resumed + focused, from the activity callbacks. */
+    static void foreground() {
+        // An overlay (Connect's menu, a system dialog) pauses the activity and takes the focus.
+        StallPolicy o = onSince(0);
+        o.ping(100 * S);
+        o.event(110 * S, StallPolicy.RESUMED, false);
+        o.event(110 * S, StallPolicy.FOCUS, false);
+        eq("overlay pause", decide(o, 140 * S), StallPolicy.HIDDEN);
+        o.ping(141 * S);
+        eq("overlay pause, still stalled", decide(o, 300 * S), StallPolicy.HIDDEN);
+        o.event(301 * S, StallPolicy.RESUMED, true);
+        o.event(301 * S, StallPolicy.FOCUS, true);
+        eq("resume restarts grace", decide(o, 340 * S), StallPolicy.GRACE);
+        // Focus alone (a window on top while still resumed).
+        StallPolicy f = onSince(0);
+        f.ping(100 * S);
+        f.event(105 * S, StallPolicy.FOCUS, false);
+        eq("focus lost", decide(f, 140 * S), StallPolicy.HIDDEN);
+        // Stopped.
+        StallPolicy s = onSince(0);
+        s.ping(100 * S);
+        s.event(105 * S, StallPolicy.STARTED, false);
+        eq("stopped", decide(s, 140 * S), StallPolicy.HIDDEN);
+    }
+
+    /** Review HIGH 2: ordinary slow work and idle screens never kill. */
+    static void noFalseKills() {
+        // A long page load: the main looper blocks 25 s at a time, then answers. Ten minutes of it.
+        StallPolicy load = onSince(0);
+        long tok = -1, answerAt = -1;
+        for (long t = 60 * S; t < 660 * S; t += 2 * S) {
+            if (tok > 0 && t >= answerAt) {
+                load.pong(tok);
+                tok = -1;
+            }
+            long n = load.ping(t);
+            if (n > 0) {
+                tok = n;
+                answerAt = t + 25 * S;
+            }
+            eq("long page load at " + t, decide(load, t).equals(StallPolicy.KILL), false);
+        }
+        // Screensaver idle: an hour with the main looper answering every ping right away.
+        StallPolicy idle = onSince(0);
+        for (long t = 0; t < 3600 * S; t += 2 * S) {
+            long n = idle.ping(t);
+            if (n > 0) idle.pong(n);
+            String d = decide(idle, t + 1);
+            if (d.equals(StallPolicy.KILL)) eq("idle never kills at " + t, d, "not kill");
+        }
+        passed++;
+        // Connect turns the display off at night and on in the morning while the main looper is busy
+        // waking up: off is never eligible, on starts the grace.
+        StallPolicy night = onSince(0);
+        night.ping(100 * S);
+        night.event(101 * S, StallPolicy.DISPLAY, false);
+        night.event(101 * S, StallPolicy.INTERACTIVE, false);
+        night.ping(102 * S);
+        eq("night", decide(night, 8 * 3600 * S), StallPolicy.OFF);
+        night.event(8 * 3600 * S, StallPolicy.INTERACTIVE, true);
+        night.event(8 * 3600 * S, StallPolicy.DISPLAY, true);
+        night.ping(8 * 3600 * S);
+        eq("morning grace", decide(night, 8 * 3600 * S + 45 * S), StallPolicy.GRACE);
+    }
+
+    /** Review HIGH 1: after the durable reservation, the same ping must still be unanswered. */
+    static void killPathRecheck() {
+        // Normal: still stalled after the write.
+        StallPolicy p = stalled();
+        Mem m = new Mem();
+        int[] kills = {0};
+        eq("kill path kills", StallPolicy.killPath(p, 140 * S, BOOT, m, x -> {}, () -> true, () -> 140 * S,
+                () -> kills[0]++), StallPolicy.KILL);
+        eq("killed once", kills[0], 1);
+        eq("reserved", m.times.size(), 1);
+
+        // The main looper answers while prefs commit() runs: no kill.
+        StallPolicy q = stalled();
+        Mem pong = new Mem();
+        pong.during = () -> q.pong(1);
+        kills[0] = 0;
+        eq("pong during the write", StallPolicy.killPath(q, 140 * S, BOOT, pong, x -> {}, () -> true,
+                () -> 141 * S, () -> kills[0]++), StallPolicy.ABORTED);
+        eq("pong during the write: no kill", kills[0], 0);
+        eq("pong during the write: slot stays reserved", pong.times.size(), 1);
+
+        // The screen goes off while commit() runs (listener event).
+        StallPolicy r = stalled();
+        Mem off = new Mem();
+        off.during = () -> r.event(140 * S, StallPolicy.DISPLAY, false);
+        eq("screen off during the write", StallPolicy.killPath(r, 140 * S, BOOT, off, x -> {}, () -> true,
+                () -> 141 * S, () -> kills[0]++), StallPolicy.ABORTED);
+        eq("screen off during the write: no kill", kills[0], 0);
+
+        // The screen goes off during the write and only the recheck poll sees it.
+        StallPolicy r2 = stalled();
+        eq("screen off seen by the recheck", StallPolicy.killPath(r2, 140 * S, BOOT, new Mem(),
+                x -> x.poll(141 * S, false, false, 0), () -> true, () -> 141 * S, () -> kills[0]++), StallPolicy.ABORTED);
+        eq("screen off seen by the recheck: no kill", kills[0], 0);
+
+        // Overlay during the write.
+        StallPolicy r3 = stalled();
+        Mem pause = new Mem();
+        pause.during = () -> r3.event(140 * S, StallPolicy.RESUMED, false);
+        eq("pause during the write", StallPolicy.killPath(r3, 140 * S, BOOT, pause, x -> {}, () -> true,
+                () -> 141 * S, () -> kills[0]++), StallPolicy.ABORTED);
+
+        // The hub setting turned off (or went stale) during the write.
+        StallPolicy r4 = stalled();
+        eq("setting off by the recheck", StallPolicy.killPath(r4, 140 * S, BOOT, new Mem(), x -> {}, () -> false,
+                () -> 141 * S, () -> kills[0]++), StallPolicy.ABORTED);
+        eq("no kills in any abort", kills[0], 0);
+
+        // The reservation fails: no kill, nothing rechecked.
+        StallPolicy r5 = stalled();
+        Mem bad = new Mem();
+        bad.fail = true;
+        eq("reserve failed", StallPolicy.killPath(r5, 140 * S, BOOT, bad, x -> { throw new AssertionError(); },
+                () -> true, () -> 141 * S, () -> kills[0]++), StallPolicy.RESERVE_FAILED);
+        // A throwing recheck fails closed.
+        StallPolicy r6 = stalled();
+        eq("recheck throws", StallPolicy.killPath(r6, 140 * S, BOOT, new Mem(), x -> { throw new IllegalStateException(); },
+                () -> true, () -> 141 * S, () -> kills[0]++), StallPolicy.ABORTED);
+        eq("still no kills", kills[0], 0);
+        // Confirm without a KILL decision never passes.
+        eq("confirm unarmed", onSince(0).confirm(500 * S, true), false);
+    }
+
+    /** On since 0, ping token 1 sent at 100 s, unanswered; decide at 140 s armed a KILL. */
+    static StallPolicy stalled() {
+        StallPolicy p = onSince(0);
+        eq("token", p.ping(100 * S), 1L);
+        eq("armed", decide(p, 140 * S), StallPolicy.KILL);
+        return p;
     }
 
     static final class Mem implements StallPolicy.Ledger {
         String boot;
         List<Long> times = new ArrayList<>();
         boolean fail, boom;
+        /** Runs inside commit(), as another thread would while the write blocks. */
+        Runnable during;
         public String boot() { return boot; }
         public List<Long> times() { return times; }
         public boolean commit(String b, List<Long> t) {
             if (boom) throw new IllegalStateException("disk");
             if (fail) return false;
+            if (during != null) during.run();
             boot = b;
             times = new ArrayList<>(t);
             return true;

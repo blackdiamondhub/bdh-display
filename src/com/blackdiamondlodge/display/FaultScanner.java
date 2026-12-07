@@ -1,7 +1,6 @@
 package com.blackdiamondlodge.display;
 
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -25,14 +24,23 @@ import java.util.regex.Pattern;
  * header names the scanned pid and either the crashed thread is a GPU thread or a backtrace frame is in
  * the vendor EGL/GLES driver.
  *
- * <p>Rereads: the cursor is (time, pid, tag, message hash) with a {@link #OVERLAP_MS} overlap and the
- * last {@link #KEEP} keys, so a line read twice (overlapping {@code -T} windows) counts once.
+ * <p>Rereads: a high-water mark. Every line older than the newest line already processed is skipped,
+ * and lines at exactly that millisecond are told apart by (pid, tid, tag, message hash). Nothing an
+ * ordinary burst of lines can flush: a line read twice (overlapping {@code -T} reads, a reread after a
+ * failed read) counts once. Logcat prints the merged buffers in time order; a line that arrives late
+ * with an older timestamp is missed rather than double counted.
+ *
+ * <p>Age: a fault line counts as {@link Batch#faults} (actionable: sent to the hub) only if its own
+ * logcat time is at or after {@code actionableFromMs} ({@link #actionableFrom}: within the last sample
+ * interval plus slack, and not before the screen last became eligible). Older ones, such as a backlog
+ * after failed reads or lines logged while the screen was off, go to {@link Batch#stale}: diagnostics
+ * for {@code /status} only, never sent as fault lines.
  */
 final class FaultScanner {
     static final String EGL_SWAP = "egl_swap", SF_DIED = "sf_died", GSL_PROTO = "gsl_proto",
             GPU_THREAD_CRASH = "gpu_thread_crash";
-    static final long OVERLAP_MS = 5_000;
-    static final int KEEP = 512;
+    /** Keys kept for lines at the high-water millisecond (only lines of that one ms go in). */
+    static final int SAME_MS_KEEP = 4096;
 
     /** epoch "sec.mmm", uid (number or name, then ':'), pid, tid, priority, tag, message. */
     static final Pattern LINE = Pattern.compile(
@@ -65,7 +73,7 @@ final class FaultScanner {
     /** One parsed logcat line. */
     static final class Line {
         long ms;
-        int uid, pid;
+        int uid, pid, tid;
         char prio;
         String tag, msg;
     }
@@ -74,29 +82,42 @@ final class FaultScanner {
     static final class Batch {
         /** New (not reread) lines of the scanned pid. */
         int lines;
-        /** New fault lines and their kinds. */
+        /** New fault lines inside the actionable window, and their kinds (what the sample reports). */
         int faults;
         final Set<String> kinds = new LinkedHashSet<>();
+        /** New fault lines older than the actionable window: diagnostics only, never acted on. */
+        int stale;
         /** Whether {@code probe} was among the scanned pid's lines (proves the read works). */
         boolean probeSeen;
     }
 
     private final int uid;
-    private long cursorMs;
-    private final Set<String> seen = new HashSet<>();
-    private final ArrayDeque<String> order = new ArrayDeque<>();
+    /** The newest line time processed, and the keys of the lines at exactly that time. */
+    private long hwMs;
+    private final Set<String> atHw = new HashSet<>();
     /** crash_dump writer pid -> crashed pid, for tombstones still being read. */
     private final Map<Integer, Integer> tombs = new HashMap<>();
     private final Set<Integer> tombsCounted = new HashSet<>();
 
     FaultScanner(int uid, long startMs) {
         this.uid = uid;
-        this.cursorMs = startMs;
+        this.hwMs = startMs;
     }
 
-    /** The {@code -T} start for the next read: the last line's time minus the overlap. */
+    /** The {@code -T} start for the next read (inclusive): the high-water mark. */
     long since() {
-        return Math.max(0, cursorMs - OVERLAP_MS);
+        return Math.max(0, hwMs);
+    }
+
+    /**
+     * The earliest logcat time (epoch ms) a fault line may have to be actionable now: within
+     * {@code windowMs} of now, and not before the screen became eligible ({@code eligibleSinceUptime},
+     * -1 if it isn't eligible now: then nothing is actionable). The uptime is mapped to the wall clock
+     * at the time of the read.
+     */
+    static long actionableFrom(long wallNow, long uptimeNow, long eligibleSinceUptime, long windowMs) {
+        if (eligibleSinceUptime < 0 || eligibleSinceUptime > uptimeNow) return Long.MAX_VALUE;
+        return Math.max(wallNow - windowMs, wallNow - (uptimeNow - eligibleSinceUptime));
     }
 
     static Line parse(String raw) {
@@ -109,6 +130,7 @@ final class FaultScanner {
         l.ms = Long.parseLong(m.group(1)) * 1000 + Long.parseLong(m.group(2));
         l.uid = u;
         l.pid = Integer.parseInt(m.group(4));
+        l.tid = Integer.parseInt(m.group(5));
         l.prio = m.group(6).charAt(0);
         l.tag = m.group(7);
         l.msg = m.group(8);
@@ -123,38 +145,46 @@ final class FaultScanner {
         return null;
     }
 
-    /**
-     * Scans {@code raw} (one logcat read) for lines of {@code pid}. A line older than {@link #since()},
-     * or already seen, is skipped. {@code probe}: a message this app logged just before the read, or null.
-     */
+    /** Scans with every new fault actionable (the previous run's inherited scan). */
     Batch scan(List<String> raw, int pid, String probe) {
+        return scan(raw, pid, probe, Long.MIN_VALUE);
+    }
+
+    /**
+     * Scans {@code raw} (one logcat read) for lines of {@code pid}. A line older than the high-water
+     * mark, or already seen at it, is skipped. {@code probe}: a message this app logged just before the
+     * read, or null. {@code actionableFromMs}: see {@link #actionableFrom}.
+     */
+    Batch scan(List<String> raw, int pid, String probe, long actionableFromMs) {
         Batch b = new Batch();
-        long floor = since();
-        long newest = cursorMs;
         for (String r : raw) {
             Line l = parse(r);
             if (l == null || l.uid != uid) continue;
             if (probe != null && l.pid == pid && l.msg.endsWith(probe)) b.probeSeen = true;
-            if (l.ms < floor) continue;
-            String key = l.ms + "|" + l.pid + "|" + l.tag + "|" + RenderCrypto.sha256hex(l.msg.getBytes(StandardCharsets.UTF_8));
-            if (!remember(key)) continue;
-            newest = Math.max(newest, l.ms);
+            if (!fresh(l)) continue;
             String kind = kind(l, pid);
             if (l.pid == pid) b.lines++;
-            if (kind != null) {
+            if (kind == null) continue;
+            if (l.ms >= actionableFromMs) {
                 b.faults++;
                 b.kinds.add(kind);
+            } else {
+                b.stale++;
             }
         }
-        cursorMs = newest;
         return b;
     }
 
-    private boolean remember(String key) {
-        if (!seen.add(key)) return false;
-        order.addLast(key);
-        while (order.size() > KEEP) seen.remove(order.removeFirst());
-        return true;
+    /** True the first time a line is seen; moves the high-water mark. */
+    private boolean fresh(Line l) {
+        if (l.ms < hwMs) return false;
+        String key = l.pid + "|" + l.tid + "|" + l.tag + "|" + RenderCrypto.sha256hex(l.msg.getBytes(StandardCharsets.UTF_8));
+        if (l.ms > hwMs) {
+            hwMs = l.ms;
+            atHw.clear();
+        }
+        if (atHw.size() >= SAME_MS_KEEP && !atHw.contains(key)) return false; // pathological: drop, never recount
+        return atHw.add(key);
     }
 
     /** The fault kind of a (new) line for {@code pid}, or null. */
