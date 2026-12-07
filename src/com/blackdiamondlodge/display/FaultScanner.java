@@ -13,8 +13,10 @@ import java.util.regex.Pattern;
 
 /**
  * Finds the graphics-driver fault lines in this app's own logcat (no READ_LOGS: an app sees only its
- * own uid). Input is {@code logcat -d -v threadtime -v epoch -v uid}, for example
- * {@code 1796600000.884 10045: 8968  9038 W Adreno-GSL: <gsl_ldd_control:548>: ioctl ... errno 71}.
+ * own uid). Input is {@code logcat -d -v threadtime -v epoch -v uid}, which Android 9 prints as
+ * {@code          1796600000.884 10045  8968  9038 W Adreno-GSL: <gsl_ldd_control:548>: ioctl ... errno 71}
+ * (no ':' after the uid in threadtime). Tests build their lines with a port of the AOSP formatter
+ * ({@code test/.../AospLogcat.java}), never a hand-written guess.
  *
  * <p>Provenance: a line counts only if its tag is on the allowlist below at that priority or higher,
  * its pid is the one being scanned (and its uid ours), and its text matches that tag's kind pattern.
@@ -42,9 +44,18 @@ final class FaultScanner {
     /** Keys kept for lines at the high-water millisecond (only lines of that one ms go in). */
     static final int SAME_MS_KEEP = 4096;
 
-    /** epoch "sec.mmm", uid (number or name, then ':'), pid, tid, priority, tag, message. */
+    /**
+     * epoch "sec.mmm", uid (number, or a passwd name of at most 5 characters), pid, tid, priority, tag,
+     * message. With {@code -v threadtime} Android's liblog (pie logprint.c, FORMAT_THREADTIME) replaces
+     * the ':' after the uid with a space; other formats keep it. Both are accepted.
+     */
     static final Pattern LINE = Pattern.compile(
-            "^\\s*(\\d{9,11})\\.(\\d{3})\\s+(\\S+?):\\s*(\\d+)\\s+(\\d+)\\s+([VDIWEF])\\s(.*?)\\s*: (.*)$");
+            "^\\s*(\\d{9,11})\\.(\\d{3})\\s+(\\S+?)(?::\\s*|\\s+)(\\d+)\\s+(\\d+)\\s+([VDIWEF])\\s(.*?)\\s*: (.*)$");
+
+    /** Whether the log read works: it completed and this pid's probe line was found and parsed. */
+    static boolean logOk(LogReader.Result rd, Batch b) {
+        return rd != null && rd.ok() && b != null && b.probeSeen;
+    }
 
     private static final String PRIO = "VDIWEF";
 

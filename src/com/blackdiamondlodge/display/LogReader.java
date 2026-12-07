@@ -11,7 +11,8 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Runs a short command (logcat) with a time limit and a byte limit. A child that hangs or floods is
- * destroyed; the lines read before that are returned (a partial last line is dropped). Pure Java 8.
+ * destroyed; the lines read before that are returned (a partial last line is dropped). A child that
+ * exits non-zero is {@link #ERROR} (its output is kept for diagnostics). Pure Java 8.
  */
 final class LogReader {
     static final String OK = "ok", TIMEOUT = "timeout", TOO_BIG = "too_big", ERROR = "error";
@@ -62,13 +63,17 @@ final class LogReader {
         reader.setDaemon(true);
         reader.start();
         String status;
+        boolean exited = false;
         try {
             boolean done = p.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
             if (!done) {
                 p.destroyForcibly();
                 status = TIMEOUT;
             } else {
-                status = OK;
+                // logcat exits non-zero when it rejects an option or can't open a buffer; its message
+                // (stderr is merged) must not pass for an empty, healthy log.
+                exited = true;
+                status = p.exitValue() == 0 ? OK : ERROR;
             }
             reader.join(500);
             if (reader.isAlive()) {
@@ -92,7 +97,7 @@ final class LogReader {
             data = buf.toByteArray();
         }
         if (tooBig) status = TOO_BIG;
-        return new Result(lines(data, OK.equals(status)), status);
+        return new Result(lines(data, exited && !tooBig), status);
     }
 
     static Result run(long timeoutMs, int maxBytes, String... cmd) {

@@ -198,6 +198,7 @@ public class MainActivity extends Activity {
     /** The previous process (same boot) logged graphics faults; sent until one sample is accepted. */
     private volatile boolean faultInherited;
     private volatile boolean lastLogOk;
+    private final DebugStall debugStall = new DebugStall();
     private volatile int lastLogLines;
     private volatile long faultsSeen;
     private volatile String lastFaultKinds = "";
@@ -468,7 +469,7 @@ public class MainActivity extends Activity {
         if (FaultScanner.settle(b, snap.gen, stallPolicy.generation())) {
             DebugLog.w("render: screen changed while reading the log; faults kept as diagnostics");
         }
-        lastLogOk = rd.ok() && b.probeSeen;
+        lastLogOk = FaultScanner.logOk(rd, b);
         lastLogLines = b.lines;
         if (b.faults > 0) {
             faultsSeen += b.faults;
@@ -1962,6 +1963,7 @@ public class MainActivity extends Activity {
                         + "POST /reload                 [token] recreate the WebView\n"
                         + "POST /navigate?url=URL       [token] load a URL\n"
                         + "POST /hub?url=URL            [token] set the hub address and reconnect\n"
+                        + "POST /debug/stall?ms=N       [token] block the main thread N ms (max 60000; stall-watchdog test)\n"
                         + "token: X-Debug-Token header\n");
             case "/status":
                 return DebugServer.Response.json(statusJson().toString(2));
@@ -2004,6 +2006,20 @@ public class MainActivity extends Activity {
                 if (!"POST".equals(r.method)) return DebugServer.Response.text(400, "POST only\n");
                 if (!r.authorized()) return DebugServer.Response.text(401, "missing/invalid X-Debug-Token\n");
                 return control(r);
+            case "/debug/stall": {
+                DebugStall.Decision d = debugStall.check(r.method, r.authorized(), r.q("ms", ""));
+                if (d.status != 200) return DebugServer.Response.text(d.status, d.message + "\n");
+                final long ms = d.ms;
+                DebugLog.w("debug API stall: blocking the main thread for " + ms + " ms");
+                runOnUiThread(() -> {
+                    try {
+                        SystemClock.sleep(ms);
+                    } finally {
+                        debugStall.done();
+                    }
+                });
+                return DebugServer.Response.json(new JSONObject().put("ok", true).put("ms", ms).toString());
+            }
             default:
                 return DebugServer.Response.text(404, "not found\n");
         }

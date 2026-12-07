@@ -11,19 +11,25 @@ public final class FaultScannerTest {
     private static int passed;
     static final int UID = 10045;
 
-    /** A threadtime line ("12-06 12:10:24.884  8968  9038 W Tag: msg") as `-v threadtime -v epoch -v uid`. */
+    /**
+     * A plain threadtime line ("12-06 12:10:24.884  8968  9038 W Tag: msg", as captured on the screen)
+     * re-printed exactly as Android 9 prints it for `-v threadtime -v epoch -v uid` ({@link AospLogcat}).
+     */
     static String tt(String line) {
-        return tt(line, String.valueOf(UID));
+        return tt(line, UID);
     }
 
-    static String tt(String line, String uid) {
-        // MM-DD HH:MM:SS.mmm pid tid P rest
+    static String tt(String line, int uid) {
+        // MM-DD HH:MM:SS.mmm pid tid P Tag: msg
         String[] p = line.trim().split("\\s+", 6);
         String[] md = p[0].split("-");
         String[] hms = p[1].split("[:.]");
         long s = LocalDateTime.of(2026, Integer.parseInt(md[0]), Integer.parseInt(md[1]), Integer.parseInt(hms[0]),
                 Integer.parseInt(hms[1]), Integer.parseInt(hms[2])).toEpochSecond(ZoneOffset.ofHours(-8));
-        return String.format("%d.%s %5s:%5s %5s %s %s", s, hms[3], uid, p[2], p[3], p[4], p[5]);
+        int cut = p[5].indexOf(": ");
+        String tag = p[5].substring(0, cut).trim(), msg = p[5].substring(cut + 2);
+        return AospLogcat.threadtimeEpochUid(s * 1000 + Integer.parseInt(hms[3]), uid, Integer.parseInt(p[2]),
+                Integer.parseInt(p[3]), p[4].charAt(0), tag, msg);
     }
 
     static long ms(String threadtime) {
@@ -47,6 +53,7 @@ public final class FaultScannerTest {
     static final String PIPE = "12-06 14:02:17.287  8968  8065 E OpenGLRenderer: Display event receiver pipe was closed or an error occurred.  events=0x9";
 
     public static void main(String[] args) {
+        format();
         parsing();
         kinds();
         provenance();
@@ -59,8 +66,40 @@ public final class FaultScannerTest {
         System.out.println("FaultScannerTest: " + passed + " passed");
     }
 
-    static void parsing() {
-        FaultScanner.Line l = FaultScanner.parse(tt(GSL));
+    /**
+     * The Android 9 format itself (AOSP pie logprint.c): threadtime drops the ':' after the uid. 1.19's
+     * pattern required it, so on the screen nothing parsed, the probe was never seen and log_ok stayed
+     * false. The golden string pins AospLogcat to the C format strings.
+     */
+    static void format() {
+        String real = AospLogcat.threadtimeEpochUid(1796606431876L, 10045, 4245, 4245, 'I', "BDHRender", "probe 5");
+        eq("golden pie line", real, "         1796606431.876 10045  4245  4245 I BDHRender: probe 5");
+        FaultScanner.Line l = FaultScanner.parse(real);
+        eq("real format parses", l != null, true);
+        eq("real format uid", l.uid, 10045);
+        eq("real format pid/tid", l.pid + "/" + l.tid, "4245/4245");
+        eq("real format tag", l.tag, "BDHRender");
+        eq("real format msg", l.msg, "probe 5");
+        eq("real format ms", l.ms, 1796606431876L);
+        eq("named uid prints as a name", AospLogcat.threadtimeEpochUid(0, 10005, 1, 1, 'I', "T", "m").contains(" u0_a5     1 "), true);
+        eq("long uid name prints as a number", AospLogcat.threadtimeEpochUid(0, 10045, 1, 1, 'I', "T", "m").contains(" 10045     1 "), true);
+        // Formats that keep the ':' (not threadtime) still parse.
+        eq("colon after uid", FaultScanner.parse("1796606431.876 10045: 4245  4245 I BDHRender: probe 5").pid, 4245);
+
+        // log_ok: the read completed and this pid's probe was found in a real-format read.
+        List<String> read = Arrays.asList(
+                AospLogcat.threadtimeEpochUid(1796606431800L, 10045, 4245, 4260, 'W', "android.os.Debug", "failed to get memory consumption info: -1"),
+                real);
+        FaultScanner.Batch b = new FaultScanner(UID, 0).scan(read, 4245, "probe 5");
+        eq("real format: probe seen", b.probeSeen, true);
+        eq("real format: lines counted", b.lines, 2);
+        eq("log_ok true", FaultScanner.logOk(new LogReader.Result(read, LogReader.OK), b), true);
+        eq("log_ok false when logcat failed", FaultScanner.logOk(new LogReader.Result(read, LogReader.ERROR), b), false);
+        FaultScanner.Batch none = new FaultScanner(UID, 0).scan(read, 4245, "probe 6");
+        eq("log_ok false without the probe", FaultScanner.logOk(new LogReader.Result(read, LogReader.OK), none), false);
+    }
+
+    static void parsing() {        FaultScanner.Line l = FaultScanner.parse(tt(GSL));
         eq("parse pid", l.pid, 8968);
         eq("parse uid", l.uid, UID);
         eq("parse prio", l.prio, 'W');
@@ -111,9 +150,9 @@ public final class FaultScannerTest {
         // Our own prev-logcat dump re-logs the old lines under BDHDisplay.
         eq("own dump", one("12-06 13:50:43.000  7995  8100 W BDHDisplay: " + GSL, 7995).faults, 0);
         eq("other pid", one(GSL, 1234).faults, 0);
-        eq("other uid", new FaultScanner(UID, 0).scan(Arrays.asList(tt(GSL, "10046")), 8968, null).faults, 0);
-        eq("system uid", new FaultScanner(UID, 0).scan(Arrays.asList(tt(GSL, "root")), 8968, null).faults, 0);
-        eq("named uid that is ours", new FaultScanner(UID, 0).scan(Arrays.asList(tt(GSL, "u0_a45")), 8968, null).faults, 1);
+        eq("other uid", new FaultScanner(UID, 0).scan(Arrays.asList(tt(GSL, 10046)), 8968, null).faults, 0);
+        eq("system uid", new FaultScanner(UID, 0).scan(Arrays.asList(tt(GSL, 0)), 8968, null).faults, 0);
+        eq("named uid that is ours (u0_a5: short enough to print as a name)", new FaultScanner(10005, 0).scan(Arrays.asList(tt(GSL, 10005)), 8968, null).faults, 1);
         // The probe proves the read sees this pid's own lines.
         FaultScanner.Batch p = new FaultScanner(UID, 0).scan(lines("12-06 12:10:20.000  8968  9100 I BDHRender: probe 7"), 8968, "probe 7");
         eq("probe seen", p.probeSeen, true);

@@ -52,6 +52,14 @@ public final class LogReaderTest {
         ProcessHandle.allProcesses().filter(h -> h.info().commandLine().orElse("").equals("sleep 32"))
                 .forEach(ProcessHandle::destroyForcibly);
 
+        // A child that exits non-zero (logcat rejecting an option or a buffer) is an error, not an
+        // empty healthy log; its output is kept for diagnostics. 1.19 called this "ok".
+        LogReader.Result bad = LogReader.run(2_000, 1 << 20, "sh", "-c", "echo 'logcat: Invalid parameter \"-v uid\"'; exit 1");
+        eq("non-zero exit: error", bad.status, LogReader.ERROR);
+        eq("non-zero exit: not ok", bad.ok(), false);
+        eq("non-zero exit: message kept", bad.lines, Arrays.asList("logcat: Invalid parameter \"-v uid\""));
+        eq("zero exit, no output: ok", LogReader.run(2_000, 1024, "sh", "-c", "exit 0").status, LogReader.OK);
+
         eq("lines: CRLF", LogReader.lines("a\r\nb\r\n".getBytes(), true), Arrays.asList("a", "b"));
         System.out.println("LogReaderTest: " + passed + " passed");
     }
