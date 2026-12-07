@@ -36,7 +36,6 @@ final class DebugServer extends Thread {
 
         boolean authorized() {
             String tok = headers.get("x-debug-token");
-            if (tok == null) tok = query.get("token");
             if (tok == null || BuildInfo.DEBUG_TOKEN_SHA256.isEmpty()) return false;
             return MessageDigest.isEqual(sha256(tok).getBytes(StandardCharsets.US_ASCII),
                     BuildInfo.DEBUG_TOKEN_SHA256.getBytes(StandardCharsets.US_ASCII));
