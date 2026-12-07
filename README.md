@@ -202,7 +202,8 @@ crash or hang and under memory pressure.
   `OpenGLRenderer`, `SurfaceComposerClient`, `ComposerService`, and GPU-thread tombstones; never
   WebView or console lines). Rereads are deduplicated with a high-water mark on the logcat time.
   A fault counts only if it was logged in the last 45 s and while the screen was on and the kiosk in
-  front; older lines (a backlog after failed reads, lines from while the screen was off) are shown as
+  front (the cutoff and the sample's screen flags come from one eligibility snapshot; if the screen
+  changes while the log is read, that sample sends 0 faults); older lines (a backlog after failed reads, lines from while the screen was off) are shown as
   `faults_stale` in `/status` and never sent as faults. Then one signed sample goes to the hub
   (`/wall-screens/device/render/`). The key is agreed once with ECDH P-256 using the screen's remote
   sign-in credential and is never sent. Each sample is HMAC-signed and echoes the `hub_nonce` from
@@ -214,7 +215,8 @@ crash or hang and under memory pressure.
   the outstanding ping and restarts a 60 s grace. Other limits: a process at least 60 s old, no
   renderer recovery in the last 60 s, and at most 3 kills an hour per boot. Each kill is reserved in
   prefs first (no kill if that write fails); after the write the screen is read again and the kill
-  goes ahead only if the very same ping is still unanswered and nothing changed.
+  goes ahead only if the very same ping is still unanswered, nothing changed and no renderer
+  recovery has started (a recovery and the final check share one lock).
 - **The kill needs the hub's go-ahead.** It runs only if the latest reply was signed by the hub,
   said `restart_frozen: true` ("Restart frozen screens" in Settings → Display) and was sent at most
   120 s ago. No reply, an unsigned or failed reply, or a hub without the render endpoint means no

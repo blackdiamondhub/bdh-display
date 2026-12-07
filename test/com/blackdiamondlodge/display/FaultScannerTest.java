@@ -53,6 +53,7 @@ public final class FaultScannerTest {
         rereads();
         burst();
         age();
+        generationRace();
         tombstones();
         replay();
         System.out.println("FaultScannerTest: " + passed + " passed");
@@ -140,6 +141,46 @@ public final class FaultScannerTest {
         int total = 0;
         for (int i = 0; i < 20; i++) total += u.scan(lines(GSL, GSL_CMD), 8968, null).faults;
         eq("20 rereads", total, 2);
+    }
+
+    /**
+     * Round 2 H5: the cutoff and the screen flags come from one eligibility generation. An off-then-on
+     * between classifying the batch and building the sample sends 0 actionable faults (kept as stale).
+     */
+    static void generationRace() {
+        long fault = ms(GSL), wall = fault + 5_000, up = 2_000_000;
+        StallPolicy p = new StallPolicy();
+        StallPolicyTest.set(p, up - 600_000, true, true);       // on and in front for 10 minutes
+        StallPolicy.Snapshot snap = p.snapshot();
+        eq("snapshot on", snap.screenOn, Boolean.TRUE);
+        eq("snapshot front", snap.inFront, Boolean.TRUE);
+        eq("snapshot eligible since", snap.eligibleSince, up - 600_000);
+        FaultScanner s = new FaultScanner(UID, 0);
+        FaultScanner.Batch b = s.scan(lines(GSL), 8968, null,
+                FaultScanner.actionableFrom(wall, up, snap.eligibleSince, 45_000));
+        eq("classified actionable", b.faults, 1);
+        // Off, then on again, after classification and before the sample is built.
+        p.event(up + 100, StallPolicy.DISPLAY, false);
+        p.event(up + 200, StallPolicy.DISPLAY, true);
+        eq("screen looks the same", p.eligible(), Boolean.TRUE);
+        eq("settled", FaultScanner.settle(b, snap.gen, p.generation()), true);
+        eq("race: sample sends 0", b.faults, 0);
+        eq("race: no kinds", b.kinds.isEmpty(), true);
+        eq("race: kept as stale", b.stale, 1);
+        // Control: no change in between keeps the fault.
+        StallPolicy q = new StallPolicy();
+        StallPolicyTest.set(q, up - 600_000, true, true);
+        StallPolicy.Snapshot qs = q.snapshot();
+        FaultScanner.Batch c = new FaultScanner(UID, 0).scan(lines(GSL), 8968, null,
+                FaultScanner.actionableFrom(wall, up, qs.eligibleSince, 45_000));
+        eq("control: unchanged", FaultScanner.settle(c, qs.gen, q.generation()), false);
+        eq("control: counts", c.faults, 1);
+        // A snapshot taken while off has no cutoff and off flags.
+        StallPolicy o = new StallPolicy();
+        StallPolicyTest.set(o, 0, false, true);
+        StallPolicy.Snapshot os = o.snapshot();
+        eq("off snapshot", os.eligibleSince, -1L);
+        eq("off flag", os.screenOn, Boolean.FALSE);
     }
 
     static String at(String line, String time) {

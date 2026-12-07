@@ -121,6 +121,40 @@ final class StallPolicy {
 
     synchronized long generation() { return gen; }
 
+    /** One eligibility generation's view, read under one lock: what a render sample reports. */
+    static final class Snapshot {
+        final long gen, eligibleSince;
+        final Boolean screenOn, inFront;
+
+        Snapshot(long gen, long eligibleSince, Boolean screenOn, Boolean inFront) {
+            this.gen = gen;
+            this.eligibleSince = eligibleSince;
+            this.screenOn = screenOn;
+            this.inFront = inFront;
+        }
+    }
+
+    synchronized Snapshot snapshot() {
+        return new Snapshot(gen, eligibleSince(), screenOn(), inFront());
+    }
+
+    /**
+     * A renderer recovery (recreate) is starting. Disarms any KILL decision; {@link #confirm} also
+     * refuses while the recovery is within {@link #RECOVERY_QUIET_MS}. Synchronized with
+     * {@link #confirmAndKill}, so a recovery either lands before the confirm (no kill) or never starts.
+     */
+    synchronized void recovery(long now) {
+        recoveryAt = now;
+        armedGen = -1;
+    }
+
+    private long recoveryAt = -1;
+
+    private boolean recovering(long now, long lastRecovery) {
+        long r = Math.max(recoveryAt, lastRecovery);
+        return r >= 0 && now - r < RECOVERY_QUIET_MS;
+    }
+
     /** A new ping token to post to the main looper, or -1 if one is still outstanding in this generation. */
     synchronized long ping(long now) {
         if (pingGen == gen && pongToken != pingToken) return -1;
@@ -154,7 +188,7 @@ final class StallPolicy {
         String why = gate(now);
         if (why != null) return why;
         if (now - processStart < MIN_AGE_MS) return YOUNG;
-        if (lastRecovery >= 0 && now - lastRecovery < RECOVERY_QUIET_MS) return RECOVERING;
+        if (recovering(now, lastRecovery)) return RECOVERING;
         if (!restartFrozen) return SETTING_OFF;
         if (bootId == null || bootId.isEmpty()) return NO_BOOT;
         if (recent(now, bootId, ledgerBoot, ledger).size() >= CAP) return CAPPED;
@@ -175,12 +209,21 @@ final class StallPolicy {
     /**
      * After the reservation: the KILL decision still holds for the very same ping. Nothing changed
      * (same generation, so no screen, focus or lifecycle event and no suspend), the ping is still
-     * unanswered and still the current one, and the hub setting is still on.
+     * unanswered and still the current one, no renderer recovery has started, and the hub setting is
+     * still on.
      */
-    synchronized boolean confirm(long now, boolean restartFrozen) {
+    synchronized boolean confirm(long now, boolean restartFrozen, long lastRecovery) {
         if (armedGen < 0 || armedGen != gen || armedToken != pingToken || pingGen != gen) return false;
         if (pongToken == armedToken) return false;
+        if (recovering(now, lastRecovery)) return false;
         return restartFrozen && gate(now) == null;
+    }
+
+    /** {@link #confirm}, then {@code kill} while still holding the lock (so no recovery can start in between). */
+    synchronized boolean confirmAndKill(long now, boolean restartFrozen, long lastRecovery, Runnable kill) {
+        if (!confirm(now, restartFrozen, lastRecovery)) return false;
+        kill.run();
+        return true;
     }
 
     /** The screen inputs the kill path reads again after the reservation. */
@@ -194,16 +237,17 @@ final class StallPolicy {
      * Returns {@link #KILL} only when {@code kill} ran.
      */
     static String killPath(StallPolicy p, long now, String bootId, Ledger ledger, Recheck recheck,
-                           BooleanSupplier restartFrozen, java.util.function.LongSupplier clock, Runnable kill) {
+                           BooleanSupplier restartFrozen, java.util.function.LongSupplier lastRecovery,
+                           java.util.function.LongSupplier clock, Runnable kill) {
         if (!tryReserve(now, bootId, ledger)) return RESERVE_FAILED;
         try {
             recheck.run(p);
         } catch (RuntimeException e) {
             return ABORTED;
         }
-        if (!p.confirm(clock.getAsLong(), restartFrozen.getAsBoolean())) return ABORTED;
-        kill.run();
-        return KILL;
+        boolean on = restartFrozen.getAsBoolean();
+        long rec = lastRecovery.getAsLong();
+        return p.confirmAndKill(clock.getAsLong(), on, rec, kill) ? KILL : ABORTED;
     }
 
     /** The kill times within the cap window, for this boot only. */

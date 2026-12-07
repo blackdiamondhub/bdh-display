@@ -410,7 +410,8 @@ public class MainActivity extends Activity {
                 if (StallPolicy.KILL.equals(d)) {
                     // Reserve, poll the screen again, confirm the same ping is still unanswered, then kill.
                     d = StallPolicy.killPath(stallPolicy, now, bootId, ledger, pol -> pollScreen(),
-                            () -> render.restartFrozen(SystemClock.uptimeMillis()), SystemClock::uptimeMillis,
+                            () -> render.restartFrozen(SystemClock.uptimeMillis()), () -> lastRecovery,
+                            SystemClock::uptimeMillis,
                             () -> android.os.Process.killProcess(android.os.Process.myPid()));
                 } else if (StallPolicy.SETTING_OFF.equals(d)) {
                     if (wouldKillGen != stallPolicy.generation()) {
@@ -456,11 +457,17 @@ public class MainActivity extends Activity {
                 LOG_RENDER_TIMEOUT_MS, LOG_RENDER_MAX);
         lastLogStatus = rd.status;
         // Only faults logged in the last sample interval (plus slack), and since the screen last became
-        // eligible, count; a backlog or lines from while the screen was off are diagnostics only.
+        // eligible, count; a backlog or lines from while the screen was off are diagnostics only. The
+        // cutoff and the screen_on/visible flags come from one eligibility generation (snap).
         pollScreen();
+        StallPolicy.Snapshot snap = stallPolicy.snapshot();
         long from = FaultScanner.actionableFrom(System.currentTimeMillis(), SystemClock.uptimeMillis(),
-                stallPolicy.eligibleSince(), FAULT_WINDOW_MS);
+                snap.eligibleSince, FAULT_WINDOW_MS);
         FaultScanner.Batch b = scanner.scan(rd.lines, android.os.Process.myPid(), probe, from);
+        // The screen changed after the cutoff was taken: this batch's faults don't match the flags.
+        if (FaultScanner.settle(b, snap.gen, stallPolicy.generation())) {
+            DebugLog.w("render: screen changed while reading the log; faults kept as diagnostics");
+        }
         lastLogOk = rd.ok() && b.probeSeen;
         lastLogLines = b.lines;
         if (b.faults > 0) {
@@ -475,7 +482,7 @@ public class MainActivity extends Activity {
         if (!"ok".equals(k)) return;
 
         long now = SystemClock.uptimeMillis();
-        Boolean on = stallPolicy.screenOn(), front = stallPolicy.inFront();
+        Boolean on = snap.screenOn, front = snap.inFront;
         boolean showing = Boolean.TRUE.equals(on) && Boolean.TRUE.equals(front);
         long frame = lastFrameAt;
         long stall = stallPolicy.stallMs(now);
@@ -1071,7 +1078,10 @@ public class MainActivity extends Activity {
     }
 
     private void recreate(String why, long delayMs) {
-        lastRecovery = SystemClock.uptimeMillis(); // the stall watchdog stays out of the way of a recovery
+        // Tell the stall watchdog first: it disarms, and a kill already confirming finishes before this returns.
+        long t = SystemClock.uptimeMillis();
+        if (stallPolicy != null) stallPolicy.recovery(t);
+        lastRecovery = t;
         log("recreating webview: " + why);
         destroyWebView();
         h.removeCallbacks(retryLoad);

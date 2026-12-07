@@ -120,6 +120,20 @@ final class FaultScanner {
         return Math.max(wallNow - windowMs, wallNow - (uptimeNow - eligibleSinceUptime));
     }
 
+    /**
+     * The batch was classified with the cutoff of eligibility generation {@code snapGen}. If the
+     * generation is no longer {@code genNow} (the screen went off, lost focus, slept...), its
+     * actionable faults no longer match the flags the sample reports: they become stale (diagnostics)
+     * and the sample sends 0. Returns true if it moved anything.
+     */
+    static boolean settle(Batch b, long snapGen, long genNow) {
+        if (snapGen == genNow || b.faults == 0) return false;
+        b.stale += b.faults;
+        b.faults = 0;
+        b.kinds.clear();
+        return true;
+    }
+
     static Line parse(String raw) {
         if (raw == null) return null;
         Matcher m = LINE.matcher(raw);

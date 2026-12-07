@@ -279,7 +279,7 @@ public final class StallPolicyTest {
         StallPolicy p = stalled();
         Mem m = new Mem();
         int[] kills = {0};
-        eq("kill path kills", StallPolicy.killPath(p, 140 * S, BOOT, m, x -> {}, () -> true, () -> 140 * S,
+        eq("kill path kills", StallPolicy.killPath(p, 140 * S, BOOT, m, x -> {}, () -> true, () -> -1L, () -> 140 * S,
                 () -> kills[0]++), StallPolicy.KILL);
         eq("killed once", kills[0], 1);
         eq("reserved", m.times.size(), 1);
@@ -290,7 +290,7 @@ public final class StallPolicyTest {
         pong.during = () -> q.pong(1);
         kills[0] = 0;
         eq("pong during the write", StallPolicy.killPath(q, 140 * S, BOOT, pong, x -> {}, () -> true,
-                () -> 141 * S, () -> kills[0]++), StallPolicy.ABORTED);
+                () -> -1L, () -> 141 * S, () -> kills[0]++), StallPolicy.ABORTED);
         eq("pong during the write: no kill", kills[0], 0);
         eq("pong during the write: slot stays reserved", pong.times.size(), 1);
 
@@ -299,13 +299,13 @@ public final class StallPolicyTest {
         Mem off = new Mem();
         off.during = () -> r.event(140 * S, StallPolicy.DISPLAY, false);
         eq("screen off during the write", StallPolicy.killPath(r, 140 * S, BOOT, off, x -> {}, () -> true,
-                () -> 141 * S, () -> kills[0]++), StallPolicy.ABORTED);
+                () -> -1L, () -> 141 * S, () -> kills[0]++), StallPolicy.ABORTED);
         eq("screen off during the write: no kill", kills[0], 0);
 
         // The screen goes off during the write and only the recheck poll sees it.
         StallPolicy r2 = stalled();
         eq("screen off seen by the recheck", StallPolicy.killPath(r2, 140 * S, BOOT, new Mem(),
-                x -> x.poll(141 * S, false, false, 0), () -> true, () -> 141 * S, () -> kills[0]++), StallPolicy.ABORTED);
+                x -> x.poll(141 * S, false, false, 0), () -> true, () -> -1L, () -> 141 * S, () -> kills[0]++), StallPolicy.ABORTED);
         eq("screen off seen by the recheck: no kill", kills[0], 0);
 
         // Overlay during the write.
@@ -313,12 +313,12 @@ public final class StallPolicyTest {
         Mem pause = new Mem();
         pause.during = () -> r3.event(140 * S, StallPolicy.RESUMED, false);
         eq("pause during the write", StallPolicy.killPath(r3, 140 * S, BOOT, pause, x -> {}, () -> true,
-                () -> 141 * S, () -> kills[0]++), StallPolicy.ABORTED);
+                () -> -1L, () -> 141 * S, () -> kills[0]++), StallPolicy.ABORTED);
 
         // The hub setting turned off (or went stale) during the write.
         StallPolicy r4 = stalled();
         eq("setting off by the recheck", StallPolicy.killPath(r4, 140 * S, BOOT, new Mem(), x -> {}, () -> false,
-                () -> 141 * S, () -> kills[0]++), StallPolicy.ABORTED);
+                () -> -1L, () -> 141 * S, () -> kills[0]++), StallPolicy.ABORTED);
         eq("no kills in any abort", kills[0], 0);
 
         // The reservation fails: no kill, nothing rechecked.
@@ -326,14 +326,53 @@ public final class StallPolicyTest {
         Mem bad = new Mem();
         bad.fail = true;
         eq("reserve failed", StallPolicy.killPath(r5, 140 * S, BOOT, bad, x -> { throw new AssertionError(); },
-                () -> true, () -> 141 * S, () -> kills[0]++), StallPolicy.RESERVE_FAILED);
+                () -> true, () -> -1L, () -> 141 * S, () -> kills[0]++), StallPolicy.RESERVE_FAILED);
         // A throwing recheck fails closed.
         StallPolicy r6 = stalled();
         eq("recheck throws", StallPolicy.killPath(r6, 140 * S, BOOT, new Mem(), x -> { throw new IllegalStateException(); },
-                () -> true, () -> 141 * S, () -> kills[0]++), StallPolicy.ABORTED);
+                () -> true, () -> -1L, () -> 141 * S, () -> kills[0]++), StallPolicy.ABORTED);
         eq("still no kills", kills[0], 0);
         // Confirm without a KILL decision never passes.
-        eq("confirm unarmed", onSince(0).confirm(500 * S, true), false);
+        eq("confirm unarmed", onSince(0).confirm(500 * S, true, -1), false);
+
+        // Round 2 H1: a renderer recovery (recreate) starts while commit() runs and the ping is still
+        // unanswered. Seen either through the policy (recreate calls recovery()) ...
+        StallPolicy v1 = stalled();
+        Mem rec1 = new Mem();
+        rec1.during = () -> v1.recovery(140 * S);
+        eq("recovery during the write", StallPolicy.killPath(v1, 140 * S, BOOT, rec1, x -> {}, () -> true,
+                () -> -1L, () -> 141 * S, () -> kills[0]++), StallPolicy.ABORTED);
+        eq("recovery during the write: ping still unanswered", v1.stallMs(141 * S) > 0, true);
+        // ... or only through the activity's lastRecovery field.
+        StallPolicy v2 = stalled();
+        long[] last = {-1};
+        Mem rec2 = new Mem();
+        rec2.during = () -> last[0] = 140 * S;
+        eq("lastRecovery set during the write", StallPolicy.killPath(v2, 140 * S, BOOT, rec2, x -> {}, () -> true,
+                () -> last[0], () -> 141 * S, () -> kills[0]++), StallPolicy.ABORTED);
+        eq("no kill with a recovery starting", kills[0], 0);
+        // Control: a recovery that ended long ago doesn't block the kill.
+        StallPolicy v3 = stalled();
+        eq("old recovery doesn't block", StallPolicy.killPath(v3, 140 * S, BOOT, new Mem(), x -> {}, () -> true,
+                () -> 10 * S, () -> 141 * S, () -> kills[0]++), StallPolicy.KILL);
+        eq("control killed", kills[0], 1);
+        // recovery() disarms even without the quiet window (it is the start of the recovery).
+        StallPolicy v4 = stalled();
+        v4.recovery(0);
+        eq("recovery disarms", v4.confirm(500 * S, true, -1), false);
+        // A recovery can't start between confirm and kill: recovery() waits for confirmAndKill's lock.
+        StallPolicy v5 = stalled();
+        long[] order = {0, 0};
+        Thread[] th = {null};
+        boolean killed = v5.confirmAndKill(141 * S, true, -1, () -> {
+            th[0] = new Thread(() -> { v5.recovery(141 * S); order[1] = System.nanoTime(); });
+            th[0].start();
+            try { Thread.sleep(100); } catch (InterruptedException ignored) { }
+            order[0] = System.nanoTime();
+        });
+        try { th[0].join(); } catch (InterruptedException ignored) { }
+        eq("confirmAndKill killed", killed, true);
+        eq("recovery waited for the kill", order[1] > order[0], true);
     }
 
     /** On since 0, ping token 1 sent at 100 s, unanswered; decide at 140 s armed a KILL. */
