@@ -118,7 +118,98 @@ public final class LogRedactTest {
         eq("exact current", new String(LogRedact.tail(curLen, older, current), StandardCharsets.UTF_8), "c1 partial-start\nc2\n");
         eq("no current", new String(LogRedact.tail(100, older, new File(dir, "none")), StandardCharsets.UTF_8),
                 "o1\no2 /x?token=" + M + "\n");
+        egressTests();
         System.out.println("LogRedactTest: " + passed + " passed");
+    }
+
+    /** As Android's org.json writes a string literal: \ " and / escaped. Independent of LogRedact.quote. */
+    private static String js(String s) {
+        return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("/", "\\/").replace("\n", "\\n") + "\"";
+    }
+
+    private static String egress(String body) {
+        return new String(LogRedact.egress("application/json; charset=utf-8", body.getBytes(StandardCharsets.UTF_8)),
+                StandardCharsets.UTF_8);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> obj(Object o) { return (Map<String, Object>) o; }
+
+    @SuppressWarnings("unchecked")
+    private static List<Object> arr(Object o) { return (List<Object>) o; }
+
+    /**
+     * The debug server's final JSON bodies (as MainActivity serializes them) through the egress
+     * pass: each must parse as JSON, keep its other text, and carry no secret value.
+     */
+    private static void egressTests() {
+        String quotedDone = "console: fetch \"ws://h:9110/voice/api/listen?display=x&screen=" + M + "\" failed";
+        String quotedLeak = "console: open \"wss://h/x?sig=" + FAKE + "\" and 'ok' \\ done";
+        String state = "listening ws://h:9110/voice/api/listen?display=x&v=1.22&screen=" + FAKE;
+        String url = "https://hub/wall#/cb?token=" + FAKE + "&v=1";
+
+        // /status (toString(2))
+        String status = "{\n  \"app\": \"bdh-display\",\n  \"url\": " + js(url) + ",\n  \"listen\": {\n    \"state\": "
+                + js(state) + ",\n    \"failures\": 0\n  },\n  \"overlay\": " + js(quotedLeak) + "\n}";
+        String out = egress(status);
+        Map<String, Object> s = obj(Json.parseAll(out));
+        eq("status parses, no fake", out.contains(FAKE), false);
+        eq("status app", s.get("app"), "bdh-display");
+        eq("status url", s.get("url"), url.replace(FAKE, M));
+        eq("status state", obj(s.get("listen")).get("state"), state.replace(FAKE, M));
+        eq("status number", obj(s.get("listen")).get("failures"), 0.0);
+        eq("status quoted text", s.get("overlay"), quotedLeak.replace(FAKE, M));
+        eq("status layout", out.startsWith("{\n  \"app\": \"bdh-display\",\n  \"url\": "), true);
+
+        // /logs?format=json: a pre-redacted quoted URL (the round-5 case) and an unredacted one
+        String logs = "{\"last\":7,\"lines\":[{\"seq\":6,\"line\":" + js(quotedDone) + "},{\"seq\":7,\"line\":"
+                + js(quotedLeak) + "}]}";
+        out = egress(logs);
+        List<Object> lines = arr(obj(Json.parseAll(out)).get("lines"));
+        eq("logs no fake", out.contains(FAKE), false);
+        eq("logs pre-redacted line kept", obj(lines.get(0)).get("line"), quotedDone);
+        eq("logs quoted line", obj(lines.get(1)).get("line"), quotedLeak.replace(FAKE, M));
+        eq("logs seq", obj(lines.get(1)).get("seq"), 7.0);
+        eq("logs untouched literal", out.contains(js(quotedDone)), true);
+        boolean plainBreaks;
+        try {
+            Json.parseAll(new String(LogRedact.redact(logs.getBytes(StandardCharsets.UTF_8)), StandardCharsets.UTF_8));
+            plainBreaks = false;
+        } catch (RuntimeException ex) {
+            plainBreaks = true;
+        }
+        eq("the plain text pass would break this JSON (why egress is per value)", plainBreaks, true);
+
+        // /discover
+        String disc = "{\n  \"type\": \"_bdh._tcp\",\n  \"hubs\": [{\n    \"name\": \"Hub\",\n    \"url\": "
+                + js("http://h:8000/?key=" + FAKE) + "\n  }]\n}";
+        out = egress(disc);
+        Map<String, Object> hub = obj(arr(obj(Json.parseAll(out)).get("hubs")).get(0));
+        eq("discover", hub.get("url"), "http://h:8000/?key=" + M);
+        eq("discover name", hub.get("name"), "Hub");
+
+        // /hub
+        out = egress("{\"ok\":true,\"hub\":" + js("http://h:8000/?code=" + FAKE) + "}");
+        eq("hub", obj(Json.parseAll(out)).get("hub"), "http://h:8000/?code=" + M);
+        eq("hub ok", obj(Json.parseAll(out)).get("ok"), Boolean.TRUE);
+
+        // /eval: the page's own JSON, a bare string or a structure; unicode escapes count too
+        out = egress(js(url));
+        eq("eval string", Json.parseAll(out), url.replace(FAKE, M));
+        out = egress("{\"href\":\"https:\\/\\/h\\/x?token\\u003d" + FAKE + "\",\"n\":[1,null,false]}");
+        eq("eval unicode escape", obj(Json.parseAll(out)).get("href"), "https://h/x?token=" + M);
+        eq("eval rest", obj(Json.parseAll(out)).get("n").toString(), "[1.0, null, false]");
+
+        // untouched JSON comes back as the same bytes; broken JSON gets the plain pass (no leak)
+        byte[] clean = "{\"a\":\"b\\/c\",\"x\":\"y=1\"}".getBytes(StandardCharsets.UTF_8);
+        eq("json unchanged", LogRedact.egress("application/json", clean) == clean, true);
+        byte[] broken = ("{\"a\":\"/x?sig=" + FAKE).getBytes(StandardCharsets.UTF_8);
+        eq("broken json, no leak", new String(LogRedact.egress("application/json", broken), StandardCharsets.UTF_8)
+                .contains(FAKE), false);
+        eq("text egress", new String(LogRedact.egress("text/plain; charset=utf-8",
+                ("x?sig=" + FAKE).getBytes(StandardCharsets.UTF_8)), StandardCharsets.UTF_8), "x?sig=" + M);
+        byte[] img = ("x?sig=" + FAKE).getBytes(StandardCharsets.UTF_8);
+        eq("binary untouched", LogRedact.egress("image/jpeg", img) == img, true);
     }
 
     private static void write(File f, String s) throws Exception {
@@ -139,6 +230,15 @@ public final class LogRedactTest {
         private int i;
 
         Json(String s) { this.s = s; }
+
+        /** The whole text as one JSON value; anything after it is an error. */
+        static Object parseAll(String text) {
+            Json j = new Json(text);
+            Object v = j.value();
+            j.ws();
+            if (j.i != text.length()) throw new IllegalArgumentException("trailing text at " + j.i + ": " + text);
+            return v;
+        }
 
         Object value() {
             ws();

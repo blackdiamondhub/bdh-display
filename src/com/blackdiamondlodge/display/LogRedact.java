@@ -181,6 +181,102 @@ final class LogRedact {
         return r.equals(s) ? utf8 : r.getBytes(StandardCharsets.UTF_8);
     }
 
+    /**
+     * A debug-server body as it leaves the display. JSON is redacted per string value (decoded,
+     * redacted, re-encoded only if it changed), so escapes such as {@code \"} and {@code \/}
+     * neither split a value nor get eaten, and the result stays valid JSON. Other text gets the
+     * plain pass; anything else is returned as is. A JSON body that doesn't tokenize gets the
+     * plain pass too (fail closed: no value leaks, even if the text was already invalid).
+     */
+    static byte[] egress(String contentType, byte[] body) {
+        if (body == null || !isText(contentType)) return body;
+        if (!isJson(contentType)) return redact(body);
+        String s = new String(body, StandardCharsets.UTF_8);
+        String r = redactJson(s);
+        if (r == null) return redact(body);
+        return r.equals(s) ? body : r.getBytes(StandardCharsets.UTF_8);
+    }
+
+    static boolean isJson(String contentType) {
+        return contentType != null && contentType.toLowerCase(Locale.ROOT).startsWith("application/json");
+    }
+
+    /**
+     * {@code json} with every string literal's decoded value redacted; everything outside string
+     * literals is copied unchanged. Returns null if a string literal is unterminated or has a bad
+     * escape.
+     */
+    static String redactJson(String json) {
+        if (json == null) return null;
+        // the cheap path (a unicode escape could spell =, so text with one is scanned)
+        if (json.indexOf('=') < 0 && json.indexOf("\\u") < 0 && !json.toLowerCase(Locale.ROOT).contains("%3d")) return json;
+        StringBuilder out = new StringBuilder(json.length());
+        StringBuilder val = new StringBuilder();
+        int i = 0, n = json.length();
+        while (i < n) {
+            char c = json.charAt(i);
+            if (c != '"') { out.append(c); i++; continue; }
+            int start = i++;
+            val.setLength(0);
+            boolean closed = false;
+            while (i < n) {
+                char d = json.charAt(i++);
+                if (d == '"') { closed = true; break; }
+                if (d != '\\') { val.append(d); continue; }
+                if (i >= n) return null;
+                char e = json.charAt(i++);
+                switch (e) {
+                    case '"': case '\\': case '/': val.append(e); break;
+                    case 'b': val.append('\b'); break;
+                    case 'f': val.append('\f'); break;
+                    case 'n': val.append('\n'); break;
+                    case 'r': val.append('\r'); break;
+                    case 't': val.append('\t'); break;
+                    case 'u':
+                        if (i + 4 > n) return null;
+                        int cp = 0;
+                        for (int k = 0; k < 4; k++) {
+                            int h = Character.digit(json.charAt(i + k), 16);
+                            if (h < 0) return null;
+                            cp = cp * 16 + h;
+                        }
+                        val.append((char) cp);
+                        i += 4;
+                        break;
+                    default: return null;
+                }
+            }
+            if (!closed) return null;
+            String v = val.toString();
+            String r = redact(v);
+            if (r.equals(v)) out.append(json, start, i);
+            else quote(r, out);
+        }
+        return out.toString();
+    }
+
+    /** {@code s} as a JSON string literal, escaped the way Android's org.json does. */
+    static void quote(String s, StringBuilder out) {
+        out.append('"');
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"': out.append("\\\""); break;
+                case '\\': out.append("\\\\"); break;
+                case '/': out.append("\\/"); break;
+                case '\b': out.append("\\b"); break;
+                case '\f': out.append("\\f"); break;
+                case '\n': out.append("\\n"); break;
+                case '\r': out.append("\\r"); break;
+                case '\t': out.append("\\t"); break;
+                default:
+                    if (c < 0x20 || c == '\u2028' || c == '\u2029') out.append(String.format("\\u%04x", (int) c));
+                    else out.append(c);
+            }
+        }
+        out.append('"');
+    }
+
     /** Whether a response of this content type is text (and so is redacted on the way out). */
     static boolean isText(String contentType) {
         if (contentType == null) return false;

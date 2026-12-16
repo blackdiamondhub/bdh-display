@@ -59,7 +59,8 @@ doesn't matter (query, fragment, hash route, nested redirect target, raw or `%`-
 counts after a boundary (start, whitespace, `? & # ; / ! " ' ( , =` or `%3F %26 %23 %2F %3B`) and
 before `=` or `%3D`. A value runs to a raw `&`, `#`, whitespace, `"`, `'`, `<`, `>` or the end
 (after `%3D` also `%26`, `%23`); a `;`, `?` or backslash inside it is part of it. JSON responses
-are redacted before they are serialized. Limit: a secret value containing a raw `'` ends at it,
+are redacted before they are serialized, then again per string value on the way out (so they stay
+valid JSON; `/eval` results included). Limit: a secret value containing a raw `'` ends at it,
 so the rest of that value is not masked. This is the same rule
 as `bdh_sdk.logredact` (`LogRedact`), checked against the same vectors
 (`test/fixtures/logredact_vectors.json`). On every start, before the debug server starts, 1.22

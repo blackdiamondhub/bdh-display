@@ -2095,6 +2095,7 @@ public class MainActivity extends Activity {
         if (!done.await(Long.parseLong(r.q("timeout", "10")), TimeUnit.SECONDS)) {
             return DebugServer.Response.text(504, "eval timed out (renderer busy or hung?)\n");
         }
+        // The page's own JSON (no tree here to walk): DebugServer redacts it per string value.
         return DebugServer.Response.json(res.get() == null ? "null" : res.get());
     }
 
