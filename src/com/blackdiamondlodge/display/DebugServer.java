@@ -113,12 +113,16 @@ final class DebugServer extends Thread {
                 DebugLog.i("debug " + req.method + " " + req.path + " from " + peer.getHostAddress() + " -> " + resp.status);
             }
             OutputStream o = sock.getOutputStream();
+            // Last line of defence: no text body leaves with a secret-looking query value
+            // (status, logs, the log file, logcat, /eval results, errors; bdh-app-voice#47).
+            // JSON is redacted per string value, so it stays valid JSON.
+            byte[] body = LogRedact.egress(resp.type, resp.body);
             String head = "HTTP/1.0 " + resp.status + " " + reason(resp.status) + "\r\n"
                     + "Content-Type: " + resp.type + "\r\n"
-                    + "Content-Length: " + resp.body.length + "\r\n"
+                    + "Content-Length: " + body.length + "\r\n"
                     + "Cache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
             o.write(head.getBytes(StandardCharsets.US_ASCII));
-            o.write(resp.body);
+            o.write(body);
             o.flush();
         } catch (IOException ignored) { }
     }

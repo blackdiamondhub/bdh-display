@@ -49,6 +49,25 @@ POST /eval /reload /navigate?url= /hub?url=    need the X-Debug-Token header
 POST /debug/stall?ms=N       [token] block the main thread N ms (1..60000, once per process)
 ```
 
+Since 1.22, the value of any secret-looking query parameter is
+replaced by `[redacted]` in every log line (logcat, `/logs`, `bdh.log`) and in every text or JSON
+response (`/status`, `/logs/file`, `/logcat`, errors), so the listen URL reads
+`...&screen=[redacted]`. A name is matched exactly (`screen`, `sig`, `code`, `pin`, `otp`,
+`session`, `ticket`, `token`, `key`, `secret`, ...) or by one of its words, split on `_ - . ~ +`
+and camelCase (`api_key`, `X-Amz-Signature`; not `keyboard` or `author`). Where the name sits
+doesn't matter (query, fragment, hash route, nested redirect target, raw or `%`-encoded): it
+counts after a boundary (start, whitespace, `? & # ; / ! " ' ( , =` or `%3F %26 %23 %2F %3B`) and
+before `=` or `%3D`. A value runs to a raw `&`, `#`, whitespace, `"`, `'`, `<`, `>` or the end
+(after `%3D` also `%26`, `%23`); a `;`, `?` or backslash inside it is part of it. JSON responses
+are redacted before they are serialized, then again per string value on the way out (so they stay
+valid JSON; `/eval` results included). Limit: a secret value containing a raw `'` ends at it,
+so the rest of that value is not masked. This is the same rule
+as `bdh_sdk.logredact` (`LogRedact`), checked against the same vectors
+(`test/fixtures/logredact_vectors.json`). On every start, before the debug server starts, 1.22
+rewrites `bdh.log` and `bdh.log.1` redacted. It deletes them if it can't, and if that fails too
+`/logs/file` withholds them. `/logs/file` serves whole lines only: a tail that starts mid-line
+drops that line.
+
 ## Wake-word listening
 
 If the hub has the `voice` container app, the display streams its mic to it nonstop for wake-word

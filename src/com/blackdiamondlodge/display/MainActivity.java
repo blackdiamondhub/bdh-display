@@ -1745,6 +1745,30 @@ public class MainActivity extends Activity {
                 .put("native_heap_mb", Debug.getNativeHeapAllocatedSize() >> 20);
     }
 
+    /**
+     * Redacts every string in {@code o} in place, before it is serialized (bdh-app-voice#47):
+     * org.json writes {@code /} as {@code \/}, so a pass over the serialized text alone would see
+     * a value split by escapes. The egress pass in DebugServer stays as a second line of defence.
+     */
+    private static JSONObject redacted(JSONObject o) throws Exception {
+        JSONArray names = o.names();
+        for (int i = 0; names != null && i < names.length(); i++) {
+            String k = names.getString(i);
+            o.put(k, redactedValue(o.get(k)));
+        }
+        return o;
+    }
+
+    private static Object redactedValue(Object v) throws Exception {
+        if (v instanceof String) return LogRedact.redact((String) v);
+        if (v instanceof JSONObject) return redacted((JSONObject) v);
+        if (v instanceof JSONArray) {
+            JSONArray a = (JSONArray) v;
+            for (int i = 0; i < a.length(); i++) a.put(i, redactedValue(a.get(i)));
+        }
+        return v;
+    }
+
     private JSONObject statusJson() throws Exception {
         long up = (SystemClock.elapsedRealtime() - startedAt) / 1000;
         return new JSONObject()
@@ -1982,7 +2006,7 @@ public class MainActivity extends Activity {
                         + "POST /debug/stall?ms=N       [token] block the main thread N ms (max 60000; stall-watchdog test)\n"
                         + "token: X-Debug-Token header\n");
             case "/status":
-                return DebugServer.Response.json(statusJson().toString(2));
+                return DebugServer.Response.json(redacted(statusJson()).toString(2));
             case "/logs": {
                 long since = Long.parseLong(r.q("since", "0"));
                 int n = Integer.parseInt(r.q("n", "500"));
@@ -1990,7 +2014,7 @@ public class MainActivity extends Activity {
                 if ("json".equals(r.q("format", ""))) {
                     JSONArray a = new JSONArray();
                     for (DebugLog.Entry e : es) a.put(new JSONObject().put("seq", e.seq).put("line", e.line));
-                    return DebugServer.Response.json(new JSONObject().put("last", DebugLog.lastSeq()).put("lines", a).toString());
+                    return DebugServer.Response.json(redacted(new JSONObject().put("last", DebugLog.lastSeq()).put("lines", a)).toString());
                 }
                 StringBuilder sb = new StringBuilder();
                 for (DebugLog.Entry e : es) sb.append(e.seq).append(' ').append(e.line).append('\n');
@@ -2013,7 +2037,7 @@ public class MainActivity extends Activity {
                 for (HubDiscovery.Hub hub : res.get())
                     a.put(new JSONObject().put("service", hub.service).put("name", hub.name)
                             .put("location", hub.location).put("url", hub.url));
-                return DebugServer.Response.json(new JSONObject().put("type", HubDiscovery.TYPE).put("hubs", a).toString(2));
+                return DebugServer.Response.json(redacted(new JSONObject().put("type", HubDiscovery.TYPE).put("hubs", a)).toString(2));
             }
             case "/eval":
             case "/reload":
@@ -2059,7 +2083,7 @@ public class MainActivity extends Activity {
                 if (settingsDialog != null && settingsDialog.isShowing()) settingsDialog.dismiss();
                 saveHubUrl(n);
             });
-            return DebugServer.Response.json(new JSONObject().put("ok", true).put("hub", n).toString());
+            return DebugServer.Response.json(redacted(new JSONObject().put("ok", true).put("hub", n)).toString());
         }
         final String code = r.body;
         final CountDownLatch done = new CountDownLatch(1);
@@ -2071,6 +2095,7 @@ public class MainActivity extends Activity {
         if (!done.await(Long.parseLong(r.q("timeout", "10")), TimeUnit.SECONDS)) {
             return DebugServer.Response.text(504, "eval timed out (renderer busy or hung?)\n");
         }
+        // The page's own JSON (no tree here to walk): DebugServer redacts it per string value.
         return DebugServer.Response.json(res.get() == null ? "null" : res.get());
     }
 

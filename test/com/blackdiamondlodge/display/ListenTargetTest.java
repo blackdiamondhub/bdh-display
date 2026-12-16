@@ -24,6 +24,8 @@ public final class ListenTargetTest {
         eq("query escaped", ListenTarget.of("http://h:1", "a b&c", null).path, "/voice/api/listen?display=a%20b%26c&v=");
         eq("default port", ListenTarget.of("http://h", "x", "1").port, 80);
         eq("screen id", ListenTarget.of("http://h:1", "x", "1", "AbC:9_z.-q").path, "/voice/api/listen?display=x&v=1&screen=AbC%3A9_z.-q");
+        // The wire path keeps the screen id (APK 1.21 protocol); what logs and /status show does not.
+        eq("ws url redacts screen id", ListenTarget.of("http://h:1", "x", "1", "AbC:9_z.-q").toString(), "ws://h:1/voice/api/listen?display=x&v=1&screen=[redacted]");
         eq("no screen id", ListenTarget.of("http://h:1", "x", "1", "").path, "/voice/api/listen?display=x&v=1");
         eq("bad screen id dropped", ListenTarget.of("http://h:1", "x", "1", "a b\"").path, "/voice/api/listen?display=x&v=1");
         eq("screen message", ListenTarget.screenMessage("ab:c"), "{\"type\":\"screen\",\"id\":\"ab:c\"}");
