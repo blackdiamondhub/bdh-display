@@ -53,33 +53,57 @@ public final class LogRedactTest {
         eq("text types", LogRedact.isText("text/plain; charset=utf-8") && LogRedact.isText("application/json; charset=utf-8")
                 && !LogRedact.isText("image/jpeg"), true);
 
-        // The persisted files from before 1.22: scrubbed once, before anything serves them.
+        // The persisted files: scrubbed on every start, before anything serves them. No marker
+        // is trusted, so a file restored or written by an older build after a start is scrubbed
+        // again on the next one.
         File dir = Files.createTempDirectory("logredact").toFile();
-        File log = new File(dir, "bdh.log"), old = new File(dir, "bdh.log.1"), marker = new File(dir, "bdh.log.redacted-1");
+        File log = new File(dir, "bdh.log"), old = new File(dir, "bdh.log.1");
         write(log, "2026-12-16 I listen: listening ws://h:9110/voice/api/listen?display=x&v=1.21&screen=" + FAKE + "\nkept line\n");
         write(old, "2026-12-15 I listen: connecting ws://h:9110/voice/api/listen?display=x&v=1.21&screen=" + FAKE + "\n");
-        eq("scrub", LogRedact.scrubOnce(marker, log, old), true);
+        eq("scrub", LogRedact.scrubAll(log, old), true);
         eq("scrubbed current", read(log).contains(FAKE), false);
         eq("scrubbed previous", read(old).contains(FAKE), false);
         eq("kept text", read(log).contains("screen=" + M + "\nkept line\n"), true);
-        eq("marker", marker.exists(), true);
+        eq("no marker written", dir.list().length, 2);
         eq("no temp left", new File(dir, "bdh.log.scrub").exists(), false);
-        write(log, "after " + FAKE + "\n");  // a later line (already redacted by DebugLog) isn't rescanned
-        eq("once", LogRedact.scrubOnce(marker, log, old) && read(log).startsWith("after "), true);
-        eq("absent files", LogRedact.scrubOnce(new File(dir, "m2"), new File(dir, "none"), new File(dir, "none.1")), true);
+        write(log, "2026-12-17 I listen: listening ws://h/voice/api/listen?screen=" + FAKE + "\n");  // after a downgrade
+        write(old, "restored /x?sig=" + FAKE + "\n");
+        eq("every start", LogRedact.scrubAll(log, old), true);
+        eq("rescrubbed current", read(log), "2026-12-17 I listen: listening ws://h/voice/api/listen?screen=" + M + "\n");
+        eq("rescrubbed previous", read(old), "restored /x?sig=" + M + "\n");
+        eq("absent files", LogRedact.scrubAll(new File(dir, "none"), new File(dir, "none.1")), true);
 
         // Fail closed: a file that can be neither rewritten nor deleted is reported.
         File stuck = new File(dir, "stuck");
         stuck.mkdir();
         write(new File(stuck, "child"), "x");
-        File m3 = new File(dir, "m3");
-        eq("withheld when stuck", LogRedact.scrubOnce(m3, stuck), false);
-        eq("no marker when stuck", m3.exists(), false);
+        eq("withheld when stuck", LogRedact.scrubAll(log, stuck), false);
         // ...and an unreadable one is deleted rather than left
         File bad = new File(dir, "bad");
         bad.mkdir();
-        eq("deleted when unreadable", LogRedact.scrubOnce(new File(dir, "m4"), bad) && !bad.exists(), true);
+        eq("deleted when unreadable", LogRedact.scrubAll(bad) && !bad.exists(), true);
 
+        // /logs/file: a byte tail that starts mid-line drops that partial line, so a cut name
+        // ("een=" of "screen=") can't carry its value out.
+        File t = new File(dir, "tail.log");
+        String first = "2026-12-17 I listen: listening ws://h/voice/api/listen?display=x&screen=" + FAKE;
+        String second = "2026-12-17 I next line\n";
+        write(t, first + "\n" + second);
+        String cut = "een=" + FAKE + "\n" + second;  // the tail starts inside "screen"
+        String got = new String(LogRedact.tail(t, cut.getBytes(StandardCharsets.UTF_8).length), StandardCharsets.UTF_8);
+        eq("cut name dropped", got, second);
+        eq("partial line value gone", got.contains(FAKE), false);
+        int whole = (first + "\n" + second).getBytes(StandardCharsets.UTF_8).length;
+        eq("whole file", new String(LogRedact.tail(t, whole), StandardCharsets.UTF_8),
+                first.replace(FAKE, M) + "\n" + second);
+        eq("more than the file", new String(LogRedact.tail(t, whole + 100), StandardCharsets.UTF_8),
+                first.replace(FAKE, M) + "\n" + second);
+        eq("tail on a line boundary", new String(LogRedact.tail(t, second.length()), StandardCharsets.UTF_8), second);
+        eq("one long cut line", LogRedact.tail(t, 10).length, 0);
+        eq("absent tail", LogRedact.tail(new File(dir, "none"), 100).length, 0);
+        // an unredacted line in the file is redacted on the way out, too
+        write(t, "x\n/x?api_key=" + FAKE + "\n");
+        eq("tail redacts", new String(LogRedact.tail(t, 100), StandardCharsets.UTF_8), "x\n/x?api_key=" + M + "\n");
         System.out.println("LogRedactTest: " + passed + " passed");
     }
 

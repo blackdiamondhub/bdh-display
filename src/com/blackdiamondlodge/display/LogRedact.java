@@ -23,7 +23,9 @@ import java.util.regex.Pattern;
  * <ul>
  * <li>A parameter list starts after a raw {@code ?} or {@code #} (the fragment is its own
  * list), or at a raw {@code &} or {@code ;} directly followed by {@code name=}. Pairs split
- * on raw {@code &} and {@code ;} only ({@code %26} inside a value is part of it). A list ends
+ * on raw {@code &} and {@code ;} only ({@code %26} inside a value is part of it). A fragment
+ * that starts with a route ({@code #/callback?screen=...}) keeps the route up to its first
+ * {@code ?}; the parameters follow it. A list ends
  * at whitespace, a quote, {@code < > \}.</li>
  * <li>A name is secret if, percent-decoded, it is one of {@link #EXACT} (any case) or one of
  * its words (split on {@code _ - . ~ +} and camelCase) is in {@link #WORDS}: {@code api_key},
@@ -134,14 +136,27 @@ final class LogRedact {
     private static int list(String text, int i, boolean enc, boolean frag, StringBuilder out) {
         String[][] lv = enc ? ENC : RAW;
         int n = text.length();
+        boolean route = frag; // a fragment may start with a route: #/callback?screen=...
         while (true) {
             int j = i;
             while (j < n) {
                 char c = text.charAt(j);
                 if (stop(c) || (enc && (c == '&' || c == ';' || c == '#'))) break;
                 if (at(text, j, lv[2], enc) > 0 || (!frag && at(text, j, lv[1], enc) > 0)) break;
+                if (route && at(text, j, lv[0], enc) > 0) break;
                 j++;
             }
+            if (route && j < n) {
+                int q = at(text, j, lv[0], enc);
+                if (q > 0) {
+                    // keep the route and its ?; what follows is the parameter list
+                    out.append(text, i, j + q);
+                    i = j + q;
+                    route = false;
+                    continue;
+                }
+            }
+            route = false;
             pair(text.substring(i, j), enc, out);
             if (j >= n || stop(text.charAt(j))) return j;
             int k = at(text, j, lv[2], enc);
@@ -205,6 +220,7 @@ final class LogRedact {
         if (hasEnc) text = scan(text, true);
         return text;
     }
+
     /** UTF-8 bytes, redacted. */
     static byte[] redact(byte[] utf8) {
         if (utf8 == null) return null;
@@ -244,24 +260,54 @@ final class LogRedact {
     }
 
     /**
-     * Makes the persisted log files safe before anything serves them: each is scrubbed once
-     * (then {@code marker} is written), or deleted if scrubbing fails. Returns false only when
-     * a file holding unscrubbed lines is still there, so the caller must not serve or append
-     * to the files (fail closed).
+     * Makes the persisted log files safe before anything serves them. Runs on every start
+     * (no marker is trusted: a file can be replaced or restored between runs): each file is
+     * scrubbed, or deleted if scrubbing fails. Returns false only when a file that may hold
+     * unscrubbed lines is still there, so the caller must not serve or append to the files
+     * (fail closed).
      */
-    static boolean scrubOnce(File marker, File... files) {
-        if (marker.exists()) return true;
+    static boolean scrubAll(File... files) {
         boolean ok = true;
         for (File f : files) {
             if (scrubFile(f)) continue;
             if (f.exists() && !f.delete()) ok = false;
         }
-        if (!ok) return false;
-        try (OutputStream o = new FileOutputStream(marker, false)) {
-            o.write("1\n".getBytes(StandardCharsets.UTF_8));
-        } catch (IOException ex) {
-            // the files are clean now; a missing marker only means scrubbing again next start
+        return ok;
+    }
+
+    /**
+     * The last {@code bytes} of {@code f}, whole lines only, redacted. A tail that starts
+     * inside the file drops its partial first line: a cut parameter name ({@code en=...} of
+     * {@code screen=...}) would otherwise not be recognised and its value would be served.
+     */
+    static byte[] tail(File f, int bytes) throws IOException {
+        if (f == null || !f.exists() || bytes <= 0) return new byte[0];
+        byte[] b;
+        long start;
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r")) {
+            long len = raf.length();
+            int n = (int) Math.min(len, bytes);
+            start = len - n;
+            b = new byte[n];
+            raf.seek(start);
+            raf.readFully(b);
         }
-        return true;
+        int from = 0;
+        if (start > 0) {
+            // the byte before the tail is a newline: the tail starts on a whole line
+            boolean whole;
+            try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r")) {
+                raf.seek(start - 1);
+                whole = raf.read() == '\n';
+            }
+            if (!whole) {
+                from = b.length;
+                for (int i = 0; i < b.length; i++) {
+                    if (b[i] == '\n') { from = i + 1; break; }
+                }
+            }
+        }
+        String s = new String(b, from, b.length - from, StandardCharsets.UTF_8);
+        return redact(s).getBytes(StandardCharsets.UTF_8);
     }
 }

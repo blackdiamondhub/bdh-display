@@ -6,7 +6,6 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
@@ -40,14 +39,15 @@ final class DebugLog {
     private DebugLog() { }
 
     /**
-     * Opens the persisted log. Lines written before 1.22 may hold the listen URL's screen id,
-     * so both files are scrubbed once (or deleted) before anything can serve them; this runs
+     * Opens the persisted log. Lines written before 1.22 (or by a downgraded build) may hold
+     * the listen URL's screen id, so both files are scrubbed (or deleted) on every start,
      * before the debug server starts. If neither works, the files are withheld (fail closed).
      */
     static synchronized void init(File dir) {
         file = new File(dir, "bdh.log");
         oldFile = new File(dir, "bdh.log.1");
-        if (!LogRedact.scrubOnce(new File(dir, "bdh.log.redacted-1"), file, oldFile)) {
+        new File(dir, "bdh.log.redacted-1").delete();  // an earlier 1.22 build's marker; not trusted
+        if (!LogRedact.scrubAll(file, oldFile)) {
             fileWithheld = true;
             out = null;
             Log.w(TAG, "log files could not be scrubbed or deleted; withheld");
@@ -125,26 +125,15 @@ final class DebugLog {
     static synchronized byte[] fileTail(int bytes) {
         if (fileWithheld) return "log file withheld: it could not be scrubbed\n".getBytes(StandardCharsets.UTF_8);
         try {
-            byte[] cur = readTail(file, bytes);
-            byte[] old = cur.length < bytes ? readTail(oldFile, bytes - cur.length) : new byte[0];
+            // Whole lines only, redacted (LogRedact.tail): a cut first line could hide a name.
+            byte[] cur = LogRedact.tail(file, bytes);
+            byte[] old = cur.length < bytes ? LogRedact.tail(oldFile, bytes - cur.length) : new byte[0];
             byte[] all = new byte[old.length + cur.length];
             System.arraycopy(old, 0, all, 0, old.length);
             System.arraycopy(cur, 0, all, old.length, cur.length);
             return all;
         } catch (IOException ex) {
             return ("read failed: " + ex).getBytes(StandardCharsets.UTF_8);
-        }
-    }
-
-    private static byte[] readTail(File f, int bytes) throws IOException {
-        if (f == null || !f.exists() || bytes <= 0) return new byte[0];
-        try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
-            long len = raf.length();
-            int n = (int) Math.min(len, bytes);
-            byte[] b = new byte[n];
-            raf.seek(len - n);
-            raf.readFully(b);
-            return b;
         }
     }
 }

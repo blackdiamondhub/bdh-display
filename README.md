@@ -52,11 +52,14 @@ POST /debug/stall?ms=N       [token] block the main thread N ms (1..60000, once 
 Since 1.22, the value of any secret-looking query parameter is
 replaced by `[redacted]` in every log line (logcat, `/logs`, `bdh.log`) and in every text or JSON
 response (`/status`, `/logs/file`, `/logcat`, errors), so the listen URL reads
-`...&screen=[redacted]`. Matched names are `screen`, `sig`, `code`, `pin`, `otp`, `session`,
-`ticket`, `pwd` and `jwt`, plus any name containing `token`, `key`, `secret`, `signature`,
-`password`, `passwd`, `credential`, `auth` or `hmac`; this is the same rule as `bdh_sdk.logredact`
-(`LogRedact`). On its first start, 1.22 rewrites `bdh.log` and `bdh.log.1` redacted before the
-debug server starts. It deletes them if it can't, and if that fails too `/logs/file` withholds them.
+`...&screen=[redacted]`. A name is matched exactly (`screen`, `sig`, `code`, `pin`, `otp`,
+`session`, `ticket`, `token`, `key`, `secret`, ...) or by one of its words, split on `_ - . ~ +`
+and camelCase (`api_key`, `X-Amz-Signature`; not `keyboard` or `author`). This is the same rule
+as `bdh_sdk.logredact` (`LogRedact`), checked against the same vectors
+(`test/fixtures/logredact_vectors.json`). On every start, before the debug server starts, 1.22
+rewrites `bdh.log` and `bdh.log.1` redacted. It deletes them if it can't, and if that fails too
+`/logs/file` withholds them. `/logs/file` serves whole lines only: a tail that starts mid-line
+drops that line.
 
 ## Wake-word listening
 
