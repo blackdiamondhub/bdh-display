@@ -104,6 +104,20 @@ public final class LogRedactTest {
         // an unredacted line in the file is redacted on the way out, too
         write(t, "x\n/x?api_key=" + FAKE + "\n");
         eq("tail redacts", new String(LogRedact.tail(t, 100), StandardCharsets.UTF_8), "x\n/x?api_key=" + M + "\n");
+        // The two-file tail is one contiguous run: older lines only when the current file fits whole.
+        File older = new File(dir, "two.log.1"), current = new File(dir, "two.log");
+        write(older, "o1\no2 /x?token=" + FAKE + "\n");
+        write(current, "c1 partial-start\nc2\n");
+        int curLen = (int) current.length();
+        eq("cut current, no older", new String(LogRedact.tail(curLen - 3, older, current), StandardCharsets.UTF_8), "c2\n");
+        int oldLen = (int) older.length();
+        eq("whole current, older from a line start", new String(LogRedact.tail(curLen + oldLen - 3, older, current),
+                StandardCharsets.UTF_8), "o2 /x?token=" + M + "\nc1 partial-start\nc2\n");
+        eq("whole current, older cut", new String(LogRedact.tail(curLen + oldLen - 4, older, current),
+                StandardCharsets.UTF_8), "c1 partial-start\nc2\n");
+        eq("exact current", new String(LogRedact.tail(curLen, older, current), StandardCharsets.UTF_8), "c1 partial-start\nc2\n");
+        eq("no current", new String(LogRedact.tail(100, older, new File(dir, "none")), StandardCharsets.UTF_8),
+                "o1\no2 /x?token=" + M + "\n");
         System.out.println("LogRedactTest: " + passed + " passed");
     }
 

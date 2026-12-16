@@ -24,8 +24,9 @@ import java.util.regex.Pattern;
  * <li>A parameter list starts after a raw {@code ?} or {@code #} (the fragment is its own
  * list), or at a raw {@code &} or {@code ;} directly followed by {@code name=}. Pairs split
  * on raw {@code &} and {@code ;} only ({@code %26} inside a value is part of it). A fragment
- * that starts with a route ({@code #/callback?screen=...}) keeps the route up to its first
- * {@code ?}; the parameters follow it. A list ends
+ * that starts with a route ({@code #/callback?screen=...}: a leading {@code /} or {@code !} and
+ * no {@code =} before the first {@code ?}) keeps the route up to that {@code ?}; the parameters
+ * follow it. Any other fragment is one parameter list. A list ends
  * at whitespace, a quote, {@code < > \}.</li>
  * <li>A name is secret if, percent-decoded, it is one of {@link #EXACT} (any case) or one of
  * its words (split on {@code _ - . ~ +} and camelCase) is in {@link #WORDS}: {@code api_key},
@@ -57,6 +58,8 @@ final class LogRedact {
     // query start, fragment start, pair separators, name/value separator
     private static final String[][] RAW = {{"?"}, {"#"}, {"&", ";"}, {"="}};
     private static final String[][] ENC = {{"%3f"}, {"%23"}, {"%26", "%3b"}, {"%3d"}};
+    private static final String[] ROUTE_STARTS = {"/", "!"};
+    private static final String[] ROUTE_STARTS_ENC = {"/", "!", "%2f", "%21"};
 
     private LogRedact() { }
 
@@ -136,13 +139,16 @@ final class LogRedact {
     private static int list(String text, int i, boolean enc, boolean frag, StringBuilder out) {
         String[][] lv = enc ? ENC : RAW;
         int n = text.length();
-        boolean route = frag; // a fragment may start with a route: #/callback?screen=...
+        // A fragment is a route (#/callback?screen=...) only if it starts with / or ! and has no
+        // = before its first ?; otherwise (#token=ab?cd) it is one parameter list.
+        boolean route = frag && at(text, i, enc ? ROUTE_STARTS_ENC : ROUTE_STARTS, enc) > 0;
         while (true) {
             int j = i;
             while (j < n) {
                 char c = text.charAt(j);
                 if (stop(c) || (enc && (c == '&' || c == ';' || c == '#'))) break;
                 if (at(text, j, lv[2], enc) > 0 || (!frag && at(text, j, lv[1], enc) > 0)) break;
+                if (route && at(text, j, lv[3], enc) > 0) route = false; // an assignment: not a route
                 if (route && at(text, j, lv[0], enc) > 0) break;
                 j++;
             }
@@ -273,6 +279,22 @@ final class LogRedact {
             if (f.exists() && !f.delete()) ok = false;
         }
         return ok;
+    }
+
+    /**
+     * The last {@code bytes} of the log ({@code older} then {@code current}), whole lines only,
+     * redacted. Lines from {@code older} are included only when {@code current} fits whole, so
+     * the result is always one contiguous run of lines.
+     */
+    static byte[] tail(int bytes, File older, File current) throws IOException {
+        long curLen = current != null && current.exists() ? current.length() : 0;
+        byte[] cur = tail(current, bytes);
+        if (curLen >= bytes) return cur;
+        byte[] old = tail(older, (int) (bytes - curLen));
+        byte[] all = new byte[old.length + cur.length];
+        System.arraycopy(old, 0, all, 0, old.length);
+        System.arraycopy(cur, 0, all, old.length, cur.length);
+        return all;
     }
 
     /**

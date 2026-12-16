@@ -125,13 +125,8 @@ final class DebugLog {
     static synchronized byte[] fileTail(int bytes) {
         if (fileWithheld) return "log file withheld: it could not be scrubbed\n".getBytes(StandardCharsets.UTF_8);
         try {
-            // Whole lines only, redacted (LogRedact.tail): a cut first line could hide a name.
-            byte[] cur = LogRedact.tail(file, bytes);
-            byte[] old = cur.length < bytes ? LogRedact.tail(oldFile, bytes - cur.length) : new byte[0];
-            byte[] all = new byte[old.length + cur.length];
-            System.arraycopy(old, 0, all, 0, old.length);
-            System.arraycopy(cur, 0, all, old.length, cur.length);
-            return all;
+            // Whole, contiguous lines only, redacted: a cut first line could hide a name.
+            return LogRedact.tail(bytes, oldFile, file);
         } catch (IOException ex) {
             return ("read failed: " + ex).getBytes(StandardCharsets.UTF_8);
         }
