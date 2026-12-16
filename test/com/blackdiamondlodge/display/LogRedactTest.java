@@ -3,59 +3,49 @@ package com.blackdiamondlodge.display;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 
 /**
  * Plain-JVM tests (no JUnit); run by build.sh. The display never shows a secret-looking query
- * value (bdh-app-voice#47): the class of names, not only {@code screen}. The vectors match
- * bdh_sdk's tests/test_logredact.py.
+ * value (bdh-app-voice#47): the class of names, not only {@code screen}. The vectors are
+ * test/fixtures/logredact_vectors.json, shared with bdh-sdk and the hub MCP.
  */
 public final class LogRedactTest {
     private static int passed;
     private static final String FAKE = "Zm9vYmFyLmZha2UtdmFsdWU6ODAwMA";
     private static final String M = LogRedact.MARK;
 
+    static final String VECTORS = "test/fixtures/logredact_vectors.json";
+
     public static void main(String[] args) throws Exception {
-        String[][] vectors = {
-            {"\"WebSocket /voice/api/listen?display=192.168.1.99&v=1.21&screen=" + FAKE + "\" [accepted]",
-             "\"WebSocket /voice/api/listen?display=192.168.1.99&v=1.21&screen=" + M + "\" [accepted]"},
-            {"listening ws://192.168.1.10:9110/voice/api/listen?display=192.168.1.99&v=1.21&screen=AbC%3A9_z.-q",
-             "listening ws://192.168.1.10:9110/voice/api/listen?display=192.168.1.99&v=1.21&screen=" + M},
-            {"/x?sig=" + FAKE + "&code=" + FAKE + "&pin=1234&otp=987654", "/x?sig=" + M + "&code=" + M + "&pin=" + M + "&otp=" + M},
-            {"/x?session=" + FAKE + ";ticket=" + FAKE, "/x?session=" + M + ";ticket=" + M},
-            {"/x?pwd=" + FAKE + "&jwt=" + FAKE, "/x?pwd=" + M + "&jwt=" + M},
-            {"/x?token=" + FAKE, "/x?token=" + M},
-            {"/x?access_token=" + FAKE + "&a=1", "/x?access_token=" + M + "&a=1"},
-            {"/x?api_key=" + FAKE, "/x?api_key=" + M},
-            {"/x?apiKey=" + FAKE, "/x?apiKey=" + M},
-            {"/x?X-Amz-Signature=" + FAKE + "&X-Amz-Date=20261216", "/x?X-Amz-Signature=" + M + "&X-Amz-Date=20261216"},
-            {"/x?client_secret=" + FAKE, "/x?client_secret=" + M},
-            {"/x?Password=" + FAKE + "&passwd=" + FAKE, "/x?Password=" + M + "&passwd=" + M},
-            {"/x?credential=" + FAKE + "&auth=" + FAKE + "&hmac=" + FAKE, "/x?credential=" + M + "&auth=" + M + "&hmac=" + M},
-            {"/x?SCREEN=" + FAKE, "/x?SCREEN=" + M},
-            {"/x?%74oken=" + FAKE, "/x?%74oken=" + M},
-            {"/login?next=%2Fcb%3Ftoken%3D" + FAKE + "%26x%3D1", "/login?next=%2Fcb%3Ftoken%3D" + M + "%26x%3D1"},
-            {"/login?next=%2Fcb%3Fa%3D1%26sig%3D" + FAKE, "/login?next=%2Fcb%3Fa%3D1%26sig%3D" + M},
-            {"/login?next=%2fcb%3ftoken%3d" + FAKE, "/login?next=%2fcb%3ftoken%3d" + M},
-            {"/x?token=" + FAKE + "#frag", "/x?token=" + M + "#frag"},
-            {"GET /x?token=" + FAKE + " HTTP/1.1", "GET /x?token=" + M + " HTTP/1.1"},
-            {"url='/x?token=" + FAKE + "'", "url='/x?token=" + M + "'"},
-            {"<a href=\"/x?token=" + FAKE + "\">", "<a href=\"/x?token=" + M + "\">"},
-            {"/voice/api/listen?display=192.168.1.99&v=1.21", "/voice/api/listen?display=192.168.1.99&v=1.21"},
-            {"/x?token=&a=1", "/x?token=&a=1"},
-            {"/x?page=2&sort=name", "/x?page=2&sort=name"},
-            {"token=abc without a separator", "token=abc without a separator"},
-            {"plain text", "plain text"},
-            {"", ""},
-        };
-        for (String[] v : vectors) {
-            eq("redact " + v[0], LogRedact.redact(v[0]), v[1]);
-            eq("idempotent " + v[0], LogRedact.redact(v[1]), v[1]);
+        // The shared vectors: a byte copy of bdh-sdk's bdh_sdk/testing/logredact_vectors.json.
+        @SuppressWarnings("unchecked")
+        Map<String, Object> data = (Map<String, Object>) new Json(read(new File(VECTORS))).value();
+        eq("fixture fake", data.get("fake"), FAKE);
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> cases = (List<Map<String, Object>>) data.get("cases");
+        eq("fixture size", cases.size() >= 30, true);
+        for (Map<String, Object> c : cases) {
+            String in = fill((String) c.get("in")), out = fill((String) c.get("out"));
+            eq("redact " + c.get("name"), LogRedact.redact(in), out);
+            eq("idempotent " + c.get("name"), LogRedact.redact(out), out);
+            eq("no fake " + c.get("name"), out.contains(FAKE), false);
         }
         eq("null", LogRedact.redact((String) null), null);
-        eq("names", LogRedact.secretName("id_token") && LogRedact.secretName("%73creen")
-                && LogRedact.secretName("Client-Secret") && !LogRedact.secretName("display")
-                && !LogRedact.secretName("signal") && !LogRedact.secretName("pinned"), true);
-
+        for (String n : new String[] {"screen", "id_token", "%73creen", "Client-Secret", "api_key", "apiKey",
+                "X-Amz-Signature", "api%255Fkey", "sessionId", "%74oken"}) {
+            eq("secret " + n, LogRedact.secretName(n), true);
+        }
+        for (String n : new String[] {"display", "signal", "pinned", "keyboard", "author", "screens_page",
+                "zip_code", "X-Amz-Date", "authority", "a+b"}) {
+            eq("benign " + n, LogRedact.secretName(n), false);
+        }
+        eq("unquote keeps +", LogRedact.unquote("a+b%2Bc%zz%e2%82%ac"), "a+b+c%zz\u20ac");
+        String plain = "intent lights.on took 120 ms ? not a query";
+        eq("cheap path", LogRedact.redact(plain) == plain, true);
         // /status as JSON (org.json leaves ? & = alone)
         String status = "{\"listen\":{\"state\":\"listening ws://h:9110/voice/api/listen?display=x&v=1.22&screen=" + FAKE + "\"}}";
         String clean = new String(LogRedact.redact(status.getBytes(StandardCharsets.UTF_8)), StandardCharsets.UTF_8);
@@ -99,6 +89,90 @@ public final class LogRedactTest {
 
     private static String read(File f) throws Exception {
         return new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+    }
+
+    private static String fill(String s) {
+        return s.replace("{F}", FAKE).replace("{M}", M);
+    }
+
+    /** Just enough JSON for the fixture: objects, arrays, strings, numbers, true/false/null. */
+    static final class Json {
+        private final String s;
+        private int i;
+
+        Json(String s) { this.s = s; }
+
+        Object value() {
+            ws();
+            char c = s.charAt(i);
+            if (c == '{') {
+                Map<String, Object> m = new LinkedHashMap<>();
+                i++;
+                ws();
+                if (s.charAt(i) == '}') { i++; return m; }
+                while (true) {
+                    ws();
+                    String k = str();
+                    ws();
+                    expect(':');
+                    m.put(k, value());
+                    ws();
+                    if (s.charAt(i) == ',') { i++; continue; }
+                    expect('}');
+                    return m;
+                }
+            }
+            if (c == '[') {
+                List<Object> l = new ArrayList<>();
+                i++;
+                ws();
+                if (s.charAt(i) == ']') { i++; return l; }
+                while (true) {
+                    l.add(value());
+                    ws();
+                    if (s.charAt(i) == ',') { i++; continue; }
+                    expect(']');
+                    return l;
+                }
+            }
+            if (c == '"') return str();
+            if (s.startsWith("true", i)) { i += 4; return Boolean.TRUE; }
+            if (s.startsWith("false", i)) { i += 5; return Boolean.FALSE; }
+            if (s.startsWith("null", i)) { i += 4; return null; }
+            int j = i;
+            while (i < s.length() && "+-0123456789.eE".indexOf(s.charAt(i)) >= 0) i++;
+            if (j == i) throw new IllegalArgumentException("bad JSON at " + j);
+            return Double.valueOf(s.substring(j, i));
+        }
+
+        private String str() {
+            expect('"');
+            StringBuilder b = new StringBuilder();
+            while (true) {
+                char c = s.charAt(i++);
+                if (c == '"') return b.toString();
+                if (c != '\\') { b.append(c); continue; }
+                char e = s.charAt(i++);
+                switch (e) {
+                    case 'n': b.append('\n'); break;
+                    case 't': b.append('\t'); break;
+                    case 'r': b.append('\r'); break;
+                    case 'b': b.append('\b'); break;
+                    case 'f': b.append('\f'); break;
+                    case 'u': b.append((char) Integer.parseInt(s.substring(i, i + 4), 16)); i += 4; break;
+                    default: b.append(e); // " \ /
+                }
+            }
+        }
+
+        private void ws() {
+            while (i < s.length() && Character.isWhitespace(s.charAt(i))) i++;
+        }
+
+        private void expect(char c) {
+            if (s.charAt(i) != c) throw new IllegalArgumentException("expected " + c + " at " + i);
+            i++;
+        }
     }
 
     private static void eq(String what, Object got, Object want) {
