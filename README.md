@@ -49,6 +49,15 @@ POST /eval /reload /navigate?url= /hub?url=    need the X-Debug-Token header
 POST /debug/stall?ms=N       [token] block the main thread N ms (1..60000, once per process)
 ```
 
+Since 1.22, the value of any secret-looking query parameter is
+replaced by `[redacted]` in every log line (logcat, `/logs`, `bdh.log`) and in every text or JSON
+response (`/status`, `/logs/file`, `/logcat`, errors), so the listen URL reads
+`...&screen=[redacted]`. Matched names are `screen`, `sig`, `code`, `pin`, `otp`, `session`,
+`ticket`, `pwd` and `jwt`, plus any name containing `token`, `key`, `secret`, `signature`,
+`password`, `passwd`, `credential`, `auth` or `hmac`; this is the same rule as `bdh_sdk.logredact`
+(`LogRedact`). On its first start, 1.22 rewrites `bdh.log` and `bdh.log.1` redacted before the
+debug server starts. It deletes them if it can't, and if that fails too `/logs/file` withholds them.
+
 ## Wake-word listening
 
 If the hub has the `voice` container app, the display streams its mic to it nonstop for wake-word

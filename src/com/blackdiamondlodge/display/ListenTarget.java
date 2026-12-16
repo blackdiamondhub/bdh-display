@@ -113,8 +113,9 @@ final class ListenTarget {
         return b.toString();
     }
 
+    /** The URL for logs and status: the screen id (and any other secret-looking value) redacted. */
     @Override
     public String toString() {
-        return "ws://" + host + ":" + port + path;
+        return "ws://" + host + ":" + port + LogRedact.redact(path);
     }
 }
