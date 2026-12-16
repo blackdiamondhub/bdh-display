@@ -12,7 +12,6 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -20,23 +19,24 @@ import java.util.regex.Pattern;
  * URL's signed screen id, bdh-app-voice#47). A port of bdh_sdk.logredact; the vectors in
  * test/fixtures/logredact_vectors.json are a byte copy of the SDK's.
  *
+ * The rule is anchored on names, not on URL structure: where a name sits (query, fragment, a
+ * route in a fragment, a nested redirect target) doesn't matter.
  * <ul>
- * <li>A parameter list starts after a raw {@code ?} or {@code #} (the fragment is its own
- * list), or at a raw {@code &} or {@code ;} directly followed by {@code name=}. Pairs split
- * on raw {@code &} and {@code ;} only ({@code %26} inside a value is part of it). A fragment
- * that starts with a route ({@code #/callback?screen=...}: a leading {@code /} or {@code !} and
- * no {@code =} before the first {@code ?}) keeps the route up to that {@code ?}; the parameters
- * follow it. Any other fragment is one parameter list. A list ends
- * at whitespace, a quote, {@code < > \}.</li>
+ * <li>A name is a run of {@code A-Z a-z 0-9 . _ ~ + -} and percent escapes other than
+ * {@code %3D %3F %26 %23 %2F %3B}. It counts when it follows a boundary (start, whitespace,
+ * {@code ? & # ; / ! " ' ( , =}, or {@code %3F %26 %23 %2F %3B} in any case) and is followed
+ * by {@code =} or {@code %3D}.</li>
  * <li>A name is secret if, percent-decoded, it is one of {@link #EXACT} (any case) or one of
  * its words (split on {@code _ - . ~ +} and camelCase) is in {@link #WORDS}: {@code api_key},
  * {@code X-Amz-Signature} are; {@code keyboard}, {@code author} are not.</li>
- * <li>A secret pair's non-empty value becomes {@link #MARK}; the name stays. Idempotent.</li>
- * <li>A non-secret value holding a raw {@code ?} or {@code #} is scanned as its own text.
- * Encoded nesting ({@code %3F %23 %26 %3B %3D}) is a second scan over the whole text. One
- * level of encoding only.</li>
+ * <li>After {@code =} a value runs to a raw {@code &}, {@code #}, whitespace, {@code " ' < >}
+ * or the end (a {@code %26 ; ? /} or backslash in it is part of it); after {@code %3D} it also
+ * stops at {@code %26} and {@code %23}. A secret name's non-empty value becomes
+ * {@link #MARK}; the name stays. Idempotent. A non-secret value is scanned on, so a nested
+ * redirect target counts (one level of encoding).</li>
  * </ul>
- * Pure Java (no Android APIs) so it is unit-tested on the JVM.
+ * JSON is redacted before it is serialized (MainActivity), so an escape such as {@code \/}
+ * never splits a value; the egress pass over serialized text is a second line of defence. * Pure Java (no Android APIs) so it is unit-tested on the JVM.
  */
 final class LogRedact {
     static final String MARK = "[redacted]";
@@ -49,18 +49,14 @@ final class LogRedact {
             "token", "key", "secret", "signature", "sig", "password", "passwd", "pwd", "passcode", "credential",
             "credentials", "auth", "hmac", "jwt", "otp", "apikey", "sessionid"));
 
-    private static final Pattern NAME = Pattern.compile("[A-Za-z0-9._~%+-]+");
     private static final Pattern CAMEL = Pattern.compile("(?<=[a-z0-9])(?=[A-Z])");
     private static final Pattern SPLIT = Pattern.compile("[_.~+-]+");
-    private static final Pattern RAW_AHEAD = Pattern.compile("[A-Za-z0-9._~%+-]+=");
-    private static final Pattern ENC_AHEAD = Pattern.compile("(?i)(?:(?!%3d|%3f|%26|%3b|%23)[A-Za-z0-9._~%+-])+%3d");
-    private static final String STOPS = "\"'<>\\";
-    // query start, fragment start, pair separators, name/value separator
-    private static final String[][] RAW = {{"?"}, {"#"}, {"&", ";"}, {"="}};
-    private static final String[][] ENC = {{"%3f"}, {"%23"}, {"%26", "%3b"}, {"%3d"}};
-    private static final String[] ROUTE_STARTS = {"/", "!"};
-    private static final String[] ROUTE_STARTS_ENC = {"/", "!", "%2f", "%21"};
-
+    private static final String BOUNDARY = "?&#;/!\"'(,=";
+    private static final String[] BOUNDARY_ENC = {"%3f", "%26", "%23", "%2f", "%3b"};
+    private static final String[] NOT_NAME_ENC = {"%3f", "%26", "%23", "%2f", "%3b", "%3d"};
+    private static final String VALUE_STOPS = "&#\"'<>";
+    private static final String[] VALUE_STOPS_ENC = {"%26", "%23"};
+    private static final String[] EQ_ENC = {"%3d"};
     private LogRedact() { }
 
     /** Percent-decodes like Python's urllib.parse.unquote: {@code +} stays, bad escapes stay. */
@@ -98,135 +94,85 @@ final class LogRedact {
         return false;
     }
 
-    private static boolean stop(char c) {
-        return Character.isWhitespace(c) || Character.isSpaceChar(c) || STOPS.indexOf(c) >= 0;
+    private static boolean space(char c) {
+        return Character.isWhitespace(c) || Character.isSpaceChar(c);
     }
 
-    private static int at(String text, int i, String[] tokens, boolean enc) {
+    private static boolean at(String text, int i, String[] tokens) {
         for (String t : tokens) {
-            if (i + t.length() > text.length()) continue;
-            if (enc ? text.regionMatches(true, i, t, 0, t.length()) : text.startsWith(t, i)) return t.length();
+            if (i + t.length() <= text.length() && text.regionMatches(true, i, t, 0, t.length())) return true;
         }
-        return 0;
+        return false;
     }
 
-    private static boolean ahead(String text, int j, boolean enc) {
-        Matcher m = (enc ? ENC_AHEAD : RAW_AHEAD).matcher(text);
-        m.region(j, text.length());
-        return m.lookingAt();
+    private static boolean nameChar(char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || "._~+-".indexOf(c) >= 0;
     }
 
-    private static void pair(String pair, boolean enc, StringBuilder out) {
-        String eq = enc ? "%3d" : "=";
-        int idx = enc ? pair.toLowerCase(Locale.ROOT).indexOf(eq) : pair.indexOf(eq);
-        if (idx <= 0) {
-            out.append(pair);
-            return;
-        }
-        String name = pair.substring(0, idx);
-        String sep = pair.substring(idx, idx + eq.length());
-        String value = pair.substring(idx + eq.length());
-        if (!value.isEmpty() && !value.equals(MARK) && NAME.matcher(name).matches() && secretName(name)) {
-            out.append(name).append(sep).append(MARK);
-        } else if (!enc && (value.indexOf('?') >= 0 || value.indexOf('#') >= 0)) {
-            out.append(name).append(sep).append(scan(value, false)); // an unencoded nested URL
-        } else {
-            out.append(pair);
-        }
+    private static boolean hex(char c) {
+        return Character.digit(c, 16) >= 0 && c < 128;
     }
 
-    /** Scans one parameter list from {@code i}; returns where it ended. */
-    private static int list(String text, int i, boolean enc, boolean frag, StringBuilder out) {
-        String[][] lv = enc ? ENC : RAW;
-        int n = text.length();
-        // A fragment is a route (#/callback?screen=...) only if it starts with / or ! and has no
-        // = before its first ?; otherwise (#token=ab?cd) it is one parameter list.
-        boolean route = frag && at(text, i, enc ? ROUTE_STARTS_ENC : ROUTE_STARTS, enc) > 0;
-        while (true) {
-            int j = i;
-            while (j < n) {
-                char c = text.charAt(j);
-                if (stop(c) || (enc && (c == '&' || c == ';' || c == '#'))) break;
-                if (at(text, j, lv[2], enc) > 0 || (!frag && at(text, j, lv[1], enc) > 0)) break;
-                if (route && at(text, j, lv[3], enc) > 0) route = false; // an assignment: not a route
-                if (route && at(text, j, lv[0], enc) > 0) break;
+    private static boolean boundary(String text, int i) {
+        if (i == 0) return true;
+        char c = text.charAt(i - 1);
+        return space(c) || BOUNDARY.indexOf(c) >= 0 || (i >= 3 && at(text, i - 3, BOUNDARY_ENC));
+    }
+
+    private static int nameEnd(String text, int i) {
+        int j = i, n = text.length();
+        while (j < n) {
+            char c = text.charAt(j);
+            if (nameChar(c)) {
                 j++;
+            } else if (c == '%' && j + 2 < n && hex(text.charAt(j + 1)) && hex(text.charAt(j + 2))
+                    && !at(text, j, NOT_NAME_ENC)) {
+                j += 3;
+            } else {
+                break;
             }
-            if (route && j < n) {
-                int q = at(text, j, lv[0], enc);
-                if (q > 0) {
-                    // keep the route and its ?; what follows is the parameter list
-                    out.append(text, i, j + q);
-                    i = j + q;
-                    route = false;
-                    continue;
-                }
-            }
-            route = false;
-            pair(text.substring(i, j), enc, out);
-            if (j >= n || stop(text.charAt(j))) return j;
-            int k = at(text, j, lv[2], enc);
-            if (k > 0) {
-                out.append(text, j, j + k);
-                i = j + k;
-                continue;
-            }
-            k = frag ? 0 : at(text, j, lv[1], enc);
-            if (k > 0) {
-                out.append(text, j, j + k);
-                return list(text, j + k, enc, true, out);
-            }
-            return j; // an encoded list ends at a raw delimiter
         }
+        return j;
     }
 
-    private static String scan(String text, boolean enc) {
-        String[][] lv = enc ? ENC : RAW;
-        StringBuilder out = new StringBuilder(text.length());
-        int i = 0, n = text.length();
-        if (enc && ahead(text, 0, true)) i = list(text, 0, true, false, out);
-        while (i < n) {
-            int k = at(text, i, lv[0], enc);
-            if (k > 0) {
-                out.append(text, i, i + k);
-                i = list(text, i + k, enc, false, out);
-                continue;
-            }
-            k = at(text, i, lv[1], enc);
-            if (k > 0) {
-                out.append(text, i, i + k);
-                i = list(text, i + k, enc, true, out);
-                continue;
-            }
-            k = at(text, i, lv[2], enc);
-            if (k > 0 && ahead(text, i + k, enc)) {
-                out.append(text, i, i + k);
-                i = list(text, i + k, enc, false, out);
-                continue;
-            }
-            if (enc && text.charAt(i) == '=' && ahead(text, i + 1, true)) {
-                // an encoded query as a raw value (data=token%3D...): the value's start counts
-                out.append('=');
-                i = list(text, i + 1, true, false, out);
-                continue;
-            }
-            out.append(text.charAt(i));
-            i++;
+    private static int valueEnd(String text, int j, boolean enc) {
+        int n = text.length();
+        while (j < n) {
+            char c = text.charAt(j);
+            if (space(c) || VALUE_STOPS.indexOf(c) >= 0 || (enc && c == '%' && at(text, j, VALUE_STOPS_ENC))) break;
+            j++;
         }
-        return out.toString();
+        return j;
     }
 
-    /** {@code text} with every secret-looking query value replaced by {@link #MARK}. */
+    /** {@code text} with every secret-looking parameter value replaced by {@link #MARK}. */
     static String redact(String text) {
         if (text == null) return null;
-        boolean hasEnc = text.toLowerCase(Locale.ROOT).contains("%3d");
-        boolean hasEq = text.indexOf('=') >= 0;
-        if (!hasEq && !hasEnc) return text; // the cheap path
-        if (hasEq) text = scan(text, false);
-        if (hasEnc) text = scan(text, true);
-        return text;
+        if (text.indexOf('=') < 0 && !text.toLowerCase(Locale.ROOT).contains("%3d")) return text; // the cheap path
+        StringBuilder out = null;
+        int last = 0, i = 0, n = text.length();
+        while (i < n) {
+            if (!boundary(text, i)) { i++; continue; }
+            int j = nameEnd(text, i);
+            if (j == i) { i++; continue; }
+            int v;
+            boolean enc;
+            if (j < n && text.charAt(j) == '=') { v = j + 1; enc = false; }
+            else if (at(text, j, EQ_ENC)) { v = j + 3; enc = true; }
+            else { i = j; continue; }
+            if (!secretName(text.substring(i, j))) { i = v; continue; } // scan on inside a non-secret value
+            int e = valueEnd(text, v, enc);
+            boolean already = e - v == MARK.length() && text.startsWith(MARK, v);
+            if (e > v && !already) {
+                if (out == null) out = new StringBuilder(n);
+                out.append(text, last, v).append(MARK);
+                last = e;
+            }
+            i = Math.max(e, v);
+        }
+        if (out == null) return text;
+        return out.append(text, last, n).toString();
     }
-
     /** UTF-8 bytes, redacted. */
     static byte[] redact(byte[] utf8) {
         if (utf8 == null) return null;
