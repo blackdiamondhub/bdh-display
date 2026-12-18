@@ -2405,8 +2405,10 @@ public class MainActivity extends Activity {
                     try {
                         if ("reset".equals(stats)) juniper().stats.reset();
                         if (!plan.isEmpty()) waveInject(plan);
-                        if (!pal.isEmpty()) AssistantOverlay.paletteOverride = "auto".equals(pal) ? null : pal;
                         if (!rp.isEmpty()) err[0] = startReplay(rp);
+                        // After startReplay (its waveInject("off") clears the override); the replay's wake is
+                        // posted behind this runnable, so its show() sees the palette.
+                        if (!pal.isEmpty()) AssistantOverlay.paletteOverride = "auto".equals(pal) ? null : pal;
                     } finally {
                         done.countDown();
                     }
