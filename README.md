@@ -226,9 +226,17 @@ It replaces the old bottom pill and the wake border flash. Taps don't reach the 
 - While the reply is still audible, a `listening`, `thinking` or `idle` waits: the wave doesn't flip
   back to the mic while the reply drains. `speak_stop` and teardown clear the reply level at once.
 - Pause and talk-back hide it at once (no fade).
-- It yields (hides, state kept) while a hub alert or a voice "show" screen is open (`bdh:alert-show`
-  / `bdh:alert-close`, `BDHDisplay.assistantYield`), and for the rest of a conversation once the
-  page navigates (a voice "open").
+- It yields (hides fully, no indicator, state kept; back as it is when the takeover closes) while a
+  hub alert or a voice "show" screen is open (`bdh:alert-show` / `bdh:alert-close`,
+  `BDHDisplay.assistantYield`; a new page load drops the old document's alert), and while a voice
+  "open" screen is up: the hub navigates through `/hub/api/assist/<ticket>/`, and the overlay stays
+  hidden on the page that lands (reloads included) until the page goes elsewhere or the
+  conversation is over (`OverlayYield`). Other page loads (a reload, the screensaver going home, a
+  hub self-reload) don't hide it.
+- While it takes the taps it hides the page's own tap prompt (the screensaver's "Tap anywhere"):
+  class `bdh-juniper-on` on the root element plus one injected style rule.
+- Offline and error draw a flat line once on entry (no ease from the moving wave), then one timer
+  starts the fade.
 - Palette: day blush/lavender, night (18:00-06:00) dusty rose/soft gold.
 - Reduced motion (animator duration scale 0): fixed shapes, no fade.
 
@@ -236,7 +244,12 @@ Levels: the mic meter runs only in wake and listening, from the same PCM the lis
 (40 ms windows, 25 Hz; -50..-15 dBFS maps to 0..1). The reply meter reads the bytes `AudioTrack.write`
 accepted in 20 ms blocks and looks up the block at the playback head, so the wave follows what is
 heard, not what is queued. Both smooth with 70 ms attack and 190 ms release, and a level older
-than 200 ms counts as silence.
+than 200 ms counts as silence. Each clear or (de)activation starts a new meter generation: a
+partial window from the previous turn is dropped and a level computed before a clear is never
+published after it. `speak_stop` is a segment boundary (`PlaybackEngine`): audio already taken
+from the queue is dropped, nothing from the old reply is metered after the clear, and the next
+reply starts with an emptied track, a fresh level history and a re-read playback head. A wire
+`state` is applied against the playback state at that moment, not the last frame's.
 
 Cost: only the wave strip is invalidated, on vsync, while it moves; the loop stops when hidden,
 yielded, still or reduced. Two filled ribbons, one wide low-alpha halo stroke and the centre stroke
@@ -253,7 +266,14 @@ POST /debug/wave?mode=cycle       loop every state with synthetic levels and sam
 POST /debug/wave?state=speaking   hold one state (wake|listening|thinking|speaking|end|offline|error)
 POST /debug/wave?mode=off         stop and hide
 POST /debug/wave?stats=reset      clear the frame stats
+POST /debug/wave?replay=barge     replay wake, a reply, barge-in, a second reply, drain and end through the
+                                  real listen paths (messages + reply PCM; speaker muted, meters real)
+POST /debug/wave?replay=listen    the same up to listening with a caption, then hold (alert / talk-back tests)
+POST /debug/wave?palette=night    force the palette from the next show (night|day|auto)
 ```
+
+`/status` → `listen.assistant.wave_replay` has the replay's step and a 50 ms trace
+(`ms mode level audible`). Pausing the activity stops the injector and any replay.
 
 ## Crash diagnostics
 

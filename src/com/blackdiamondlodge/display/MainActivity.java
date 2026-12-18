@@ -162,14 +162,14 @@ public class MainActivity extends Activity {
     private int conversations;
     private String lastEnd, lastUser, lastReply;
     /** The full-screen assistant overlay (1.23, #18); replaces the old pill and wake flash. */
-    private AssistantOverlay juniper;
-    /** Yield to the page: an alert or a voice "show" screen is up / the page navigated mid-conversation. */
-    private boolean yieldAlert, yieldNav;
+    private volatile AssistantOverlay juniper;
+    /** Yield to the page: an alert is up or a voice "open" screen is showing (UI thread). */
+    private final OverlayYield overlayYield = new OverlayYield();
     /** Test-only state injector (POST /debug/wave): synthetic levels instead of the meters. */
     private volatile boolean waveSynthetic;
     private volatile boolean synthAudible;
     private long synthStart;
-    private String synthPlan;
+    private volatile String synthPlan;
     private int synthStep;
     private final LevelMeter synthMeter = new LevelMeter(1000, 1);
 
@@ -629,6 +629,8 @@ public class MainActivity extends Activity {
         ListenTarget t = ListenTarget.of(listenOrigin, localIp(), versionName(), screenId);
         if (t == null) { setListenState("bad origin " + listenOrigin); return; }
         listen = new ListenSession(t, listenListener, listenHold);
+        // A conversation already on screen (talk-back returned the mic mid-listen) keeps its meter.
+        listen.meter.setActive(juniper != null && juniper.state.micActive());
         setListenState("connecting " + t);
         listen.start();
     }
@@ -868,7 +870,13 @@ public class MainActivity extends Activity {
                 }
                 @Override public void changed(AssistantOverlayState.Mode m) {
                     log("assistant overlay: " + m);
-                    if (m == AssistantOverlayState.Mode.IDLE && yieldNav) { yieldNav = false; applyYield(); }
+                    if (m == AssistantOverlayState.Mode.IDLE && overlayYield.action()) {
+                        overlayYield.conversationOver();
+                        h.post(MainActivity.this::applyYield);
+                    }
+                }
+                @Override public void blocking(boolean on) {
+                    if (web != null) web.evaluateJavascript(blockJs(on), null);
                 }
             });
             root.addView(juniper, new FrameLayout.LayoutParams(-1, -1));
@@ -878,7 +886,23 @@ public class MainActivity extends Activity {
     }
 
     private void applyYield() {
-        if (juniper != null) juniper.setYielded(yieldAlert || yieldNav);
+        if (juniper != null) juniper.setYielded(overlayYield.yielded());
+    }
+
+    /**
+     * While the overlay takes the taps, the page hides its own tap prompts (the
+     * screensaver's "Tap anywhere"): a class on the root element and one style rule.
+     */
+    static String blockJs(boolean on) {
+        return "(function(on){var d=document,e=d.documentElement;if(!e)return;"
+                + "if(on&&!d.getElementById('bdh-juniper-css')){var s=d.createElement('style');s.id='bdh-juniper-css';"
+                + "s.textContent='html.bdh-juniper-on .bdh-saver .hint{visibility:hidden!important}';(d.head||e).appendChild(s)}"
+                + "if(on)e.classList.add('bdh-juniper-on');else e.classList.remove('bdh-juniper-on')})(" + on + ")";
+    }
+
+    /** The overlay is showing a conversation (not idle). */
+    private boolean overlayActive() {
+        return juniper != null && juniper.state.mode() != AssistantOverlayState.Mode.IDLE;
     }
 
     // Test-only injector (POST /debug/wave): off unless called; real assistant events are ignored meanwhile.
@@ -899,10 +923,13 @@ public class MainActivity extends Activity {
         h.removeCallbacks(synthTick);
         synthAudible = false;
         synthMeter.clear();
+        Replay r = replay;
+        if (r != null) r.cancel();
         if ("off".equals(plan)) {
-            if (waveSynthetic) log("debug API wave: off");
+            if (waveSynthetic || r != null) log("debug API wave: off");
             waveSynthetic = false;
             synthPlan = null;
+            AssistantOverlay.paletteOverride = null;
             o.stop();
             return;
         }
@@ -921,21 +948,205 @@ public class MainActivity extends Activity {
             if (!waveSynthetic) return;
             long now = SystemClock.uptimeMillis();
             long t = now - synthStart;
-            synthMeter.publish(synthLevel(t), now);
+            synthMeter.publish(juniper().state.mode() == AssistantOverlayState.Mode.SPEAKING
+                    ? phraseLevel(SPEAK_PHRASE, 235, t) : phraseLevel(LISTEN_PHRASE, 280, t), now);
             if ("cycle".equals(synthPlan)) synthCycle(juniper(), t, now);
             else synthHold(juniper(), synthPlan, t);
             h.postDelayed(this, 40);
         }
     };
 
-    /** A speech-like 0..1 level: syllables about 4 a second under a slow phrase envelope, with pauses. */
-    static float synthLevel(long ms) {
-        double t = ms / 1000.0;
-        double phrase = Math.sin(t * 2 * Math.PI / 3.7);
-        if (phrase < -0.55) return 0.02f;
-        double syl = Math.max(0, Math.sin(t * 2 * Math.PI * 4.1) * 0.6 + Math.sin(t * 2 * Math.PI * 6.7 + 1.3) * 0.4);
-        double env = 0.45 + 0.4 * (phrase + 0.55) / 1.55;
-        return (float) Math.min(1, 0.06 + syl * env + 0.05 * Math.sin(t * 37));
+    /** The approved prototype's representative phrases (issue #18): levels per step, looped. */
+    static final float[] SPEAK_PHRASE = {0f, .53f, .79f, .45f, .68f, 0f, .58f, .92f, .55f, .32f, .06f};
+    static final float[] LISTEN_PHRASE = {0f, .3f, .65f, 0f, .82f, .28f, .55f, .9f, .35f, .06f};
+
+    /** The phrase level at {@code ms}, stepping every {@code stepMs} with a short glide between steps. */
+    static float phraseLevel(float[] phrase, long stepMs, long ms) {
+        long k = Math.max(0, ms) / stepMs;
+        float a = phrase[(int) (k % phrase.length)], b = phrase[(int) ((k + 1) % phrase.length)];
+        float f = (Math.max(0, ms) % stepMs) / (float) stepMs;
+        // Hold most of the step, glide in the last quarter (the meter's smoothing does the rest).
+        float g = f < .75f ? 0f : (f - .75f) / .25f;
+        return a + (b - a) * g;
+    }
+
+    // Test-only replays (POST /debug/wave?replay=barge|listen): scripted voice-app messages and reply PCM fed
+    // through the real listen paths (listenListener, assistantAudio, the player and its meter), output muted.
+
+    private volatile Replay replay;
+
+    private static final String REPLY_2 = "Saturday looks sunny and cold, minus nine at the top, with light winds.";
+
+    /** One replay on its own thread, standing in for the listen socket's reader. */
+    private final class Replay implements Runnable {
+        final String plan;
+        final ListenSession s;
+        final long t0 = SystemClock.uptimeMillis();
+        private volatile boolean cancelled;
+        private final java.util.ArrayDeque<String> trace = new java.util.ArrayDeque<>();
+        private volatile String step = "start";
+        private final Thread th;
+
+        Replay(String plan, ListenSession s) {
+            this.plan = plan;
+            this.s = s;
+            th = new Thread(this, "wave-replay");
+            th.setDaemon(true);
+        }
+
+        void start() {
+            AssistantPlayer.mute = true;
+            th.start();
+            h.post(tracer);
+        }
+
+        void cancel() {
+            cancelled = true;
+            th.interrupt();
+            try { th.join(500); } catch (InterruptedException ignored) { }
+            h.removeCallbacks(tracer);
+            // Drop any reply audio it queued before the speaker is unmuted.
+            AssistantPlayer p = player;
+            if (p != null) p.release();
+            AssistantPlayer.mute = false;
+            if (replay == this) replay = null;
+        }
+
+        private void msg(String json) {
+            step = json;
+            log("replay: " + json);
+            listenListener.onMessage(s, json);
+        }
+
+        /** Waits until {@code atMs} from the start, streaming reply PCM in real time when {@code phrase} is set. */
+        private void until(long atMs, float[] phrase, long[] audioT0) throws InterruptedException {
+            while (!cancelled) {
+                long t = SystemClock.uptimeMillis() - t0;
+                if (t >= atMs) return;
+                if (phrase != null) {
+                    // 40 ms of reply audio per 40 ms, a little ahead (the socket delivers in bursts).
+                    long at = t - audioT0[0];
+                    while (audioT0[1] < at + 200) {
+                        listenListener.onAudio(s, speech(phrase, audioT0[1], 40));
+                        audioT0[1] += 40;
+                    }
+                }
+                Thread.sleep(20);
+            }
+            throw new InterruptedException();
+        }
+
+        @Override
+        public void run() {
+            try {
+                long[] a = {0, 0};
+                h.post(() -> { if (!waveSynthetic) juniper().wake(); });  // no chime: the real wake plays one aloud
+                until(900, null, a);
+                msg("{\"type\":\"state\",\"state\":\"listening\"}");
+                until(1500, null, a);
+                msg("{\"type\":\"transcript\",\"role\":\"user\",\"text\":\"What\\u2019s the snow looking like\",\"final\":false}");
+                until(2500, null, a);
+                msg("{\"type\":\"transcript\",\"role\":\"user\",\"text\":" + JSONObject.quote(SAMPLE_ASK) + ",\"final\":true}");
+                if ("listen".equals(plan)) { step = "holding listening"; return; }
+                until(3000, null, a);
+                msg("{\"type\":\"state\",\"state\":\"thinking\"}");
+                until(4000, null, a);
+                msg("{\"type\":\"speak_start\"}");
+                msg("{\"type\":\"state\",\"state\":\"speaking\"}");
+                msg("{\"type\":\"transcript\",\"role\":\"assistant\",\"text\":" + JSONObject.quote(SAMPLE_REPLY) + ",\"final\":true}");
+                a[0] = 4000; a[1] = 0;
+                until(7000, SPEAK_PHRASE, a);
+                // Barge-in: the user talks over the reply.
+                msg("{\"type\":\"speak_stop\"}");
+                msg("{\"type\":\"state\",\"state\":\"listening\"}");
+                msg("{\"type\":\"transcript\",\"role\":\"user\",\"text\":\"Actually, what about Saturday?\",\"final\":true}");
+                until(8200, null, a);
+                msg("{\"type\":\"state\",\"state\":\"thinking\"}");
+                until(9000, null, a);
+                msg("{\"type\":\"speak_start\"}");
+                msg("{\"type\":\"state\",\"state\":\"speaking\"}");
+                msg("{\"type\":\"transcript\",\"role\":\"assistant\",\"text\":" + JSONObject.quote(REPLY_2) + ",\"final\":true}");
+                a[0] = 9000; a[1] = 0;
+                until(12000, SPEAK_PHRASE, a);
+                // The app is done talking while the tail still plays: the drain rule holds the speaking wave.
+                msg("{\"type\":\"speak_end\"}");
+                msg("{\"type\":\"state\",\"state\":\"idle\"}");
+                until(14000, null, a);
+                msg("{\"type\":\"conversation_end\",\"reason\":\"done\"}");
+                until(16000, null, a);
+                step = "done";
+            } catch (InterruptedException ignored) {
+                step = "cancelled";
+            } finally {
+                if (!"listen".equals(plan) || cancelled) {
+                    AssistantPlayer.mute = false;
+                    h.postDelayed(() -> {
+                        h.removeCallbacks(tracer);
+                        if (replay == this) replay = null;
+                    }, 500);
+                }
+            }
+        }
+
+        /** Every 50 ms on the UI thread: t, overlay mode, the level the wave uses, audible. */
+        private final Runnable tracer = new Runnable() {
+            @Override
+            public void run() {
+                if (cancelled || juniper == null) return;
+                long now = SystemClock.uptimeMillis();
+                AssistantPlayer p = player;
+                ListenSession l = listen;
+                AssistantOverlayState.Mode m = juniper.state.mode();
+                float lvl = m == AssistantOverlayState.Mode.SPEAKING ? (p == null ? 0f : p.meter.smoothed(now))
+                        : l == null ? 0f : l.meter.raw(now);
+                String e = String.format(Locale.US, "%d %s %.2f %s", now - t0, m.name().toLowerCase(Locale.US), lvl,
+                        p != null && p.audible() ? "A" : "-");
+                synchronized (trace) {
+                    trace.addLast(e);
+                    while (trace.size() > 400) trace.removeFirst();
+                }
+                h.postDelayed(this, 50);
+            }
+        };
+
+        JSONObject json() throws Exception {
+            org.json.JSONArray a = new org.json.JSONArray();
+            synchronized (trace) { for (String e : trace) a.put(e); }
+            return new JSONObject().put("plan", plan).put("step", step).put("ms", SystemClock.uptimeMillis() - t0)
+                    .put("trace", a);
+        }
+    }
+
+    /** Last finished or running replay, kept for /status. */
+    private volatile Replay lastReplay;
+
+    /** {@code ms} of 24 kHz speech-like PCM at the phrase's level (a 180 Hz square wave; never audible: muted). */
+    static byte[] speech(float[] phrase, long fromMs, int ms) {
+        int n = 24 * ms;
+        byte[] b = new byte[n * 2];
+        for (int i = 0; i < n; i++) {
+            long t = fromMs + i / 24;
+            float lv = phraseLevel(phrase, 235, t);
+            double db = LevelMeter.FLOOR_DBFS + lv * (LevelMeter.TOP_DBFS - LevelMeter.FLOOR_DBFS);
+            int amp = lv <= 0 ? 0 : (int) Math.min(32000, 32768 * Math.pow(10, db / 20));
+            int v = ((fromMs * 24 + i) / 67) % 2 == 0 ? amp : -amp;
+            b[2 * i] = (byte) v;
+            b[2 * i + 1] = (byte) (v >> 8);
+        }
+        return b;
+    }
+
+    /** Starts a replay (UI thread); needs a live listen socket. */
+    private String startReplay(String plan) {
+        ListenSession s = listen;
+        if (s == null) return "no listen socket (" + listenState + ")";
+        waveInject("off");
+        Replay r = new Replay(plan, s);
+        replay = r;
+        lastReplay = r;
+        log("debug API wave replay: " + plan);
+        r.start();
+        return null;
     }
 
     private void synthCycle(AssistantOverlay o, long t, long now) {
@@ -1017,7 +1228,8 @@ public class MainActivity extends Activity {
                 .put("voice_call_volume", am.getStreamVolume(stream) + "/" + am.getStreamMaxVolume(stream))
                 .put("playback", p == null ? JSONObject.NULL : p.stats())
                 .put("overlay", juniper == null ? JSONObject.NULL : juniper.json())
-                .put("wave_injector", waveSynthetic ? synthPlan : JSONObject.NULL);
+                .put("wave_injector", waveSynthetic ? synthPlan : JSONObject.NULL)
+                .put("wave_replay", lastReplay == null ? JSONObject.NULL : lastReplay.json());
     }
 
     private void onWake(String word, Double score) {
@@ -1228,9 +1440,8 @@ public class MainActivity extends Activity {
             wallBridge.pageStarted();
             closeWallPort();
             log("page started " + url);
-            // A voice "open" navigates mid-conversation: the overlay yields for the rest of it.
-            yieldAlert = false;
-            if (juniper != null && juniper.state.mode() != AssistantOverlayState.Mode.IDLE && !waveSynthetic) yieldNav = true;
+            // The old document's alert is gone; only a voice "open" (the assist ticket URL) yields for its page.
+            overlayYield.pageStarted(url, overlayActive());
             applyYield();
         }
 
@@ -1242,6 +1453,9 @@ public class MainActivity extends Activity {
                 retryDelayMs = 5_000;
                 wallScreenPageLoaded(v, url);
                 v.evaluateJavascript(YIELD_JS, null);
+                overlayYield.pageFinished(url);
+                applyYield();
+                if (juniper != null && juniper.blocking()) v.evaluateJavascript(blockJs(true), null);
             }
         }
 
@@ -1641,7 +1855,7 @@ public class MainActivity extends Activity {
         /** An alert or a voice "show" screen opened (true) or closed: the assistant overlay yields to it. */
         @JavascriptInterface
         public void assistantYield(boolean on) {
-            h.post(() -> { yieldAlert = on; applyYield(); });
+            h.post(() -> { overlayYield.alert(on); applyYield(); });
         }
 
         @JavascriptInterface
@@ -2112,6 +2326,8 @@ public class MainActivity extends Activity {
                         + "POST /debug/wave?mode=cycle  [token] test-only: drive the assistant overlay with synthetic levels\n"
                         + "     ?state=wake|listening|thinking|speaking|end|offline|error  hold one state; ?mode=off stops;\n"
                         + "     ?stats=reset clears the overlay's frame stats (in /status assistant.overlay)\n"
+                        + "     ?replay=barge|listen  scripted voice-app messages + muted reply PCM through the real paths\n"
+                        + "     ?palette=night|day|auto  force the overlay palette from its next show\n"
                         + "token: X-Debug-Token header\n");
             case "/status":
                 return DebugServer.Response.json(redacted(statusJson()).toString(2));
@@ -2172,15 +2388,33 @@ public class MainActivity extends Activity {
                 if (!"POST".equals(r.method)) return DebugServer.Response.text(400, "POST only\n");
                 if (!r.authorized()) return DebugServer.Response.text(401, "missing/invalid X-Debug-Token\n");
                 final String mode = r.q("mode", ""), st = r.q("state", ""), stats = r.q("stats", "");
+                final String rp = r.q("replay", ""), pal = r.q("palette", "");
                 final String plan = !st.isEmpty() ? st : mode;
                 if (!plan.isEmpty() && !"off".equals(plan) && !"cycle".equals(plan) && !WAVE_HOLDS.contains(plan)) {
                     return DebugServer.Response.text(400, "mode=cycle|off or state=" + WAVE_HOLDS + "\n");
                 }
+                if (!rp.isEmpty() && !"barge".equals(rp) && !"listen".equals(rp)) {
+                    return DebugServer.Response.text(400, "replay=barge|listen\n");
+                }
+                if (!pal.isEmpty() && !"night".equals(pal) && !"day".equals(pal) && !"auto".equals(pal)) {
+                    return DebugServer.Response.text(400, "palette=night|day|auto\n");
+                }
+                final String[] err = {null};
+                final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
                 runOnUiThread(() -> {
-                    if ("reset".equals(stats)) juniper().stats.reset();
-                    if (!plan.isEmpty()) waveInject(plan);
+                    try {
+                        if ("reset".equals(stats)) juniper().stats.reset();
+                        if (!plan.isEmpty()) waveInject(plan);
+                        if (!pal.isEmpty()) AssistantOverlay.paletteOverride = "auto".equals(pal) ? null : pal;
+                        if (!rp.isEmpty()) err[0] = startReplay(rp);
+                    } finally {
+                        done.countDown();
+                    }
                 });
-                return DebugServer.Response.json(new JSONObject().put("ok", true).put("plan", plan).toString());
+                done.await(3, java.util.concurrent.TimeUnit.SECONDS);
+                if (err[0] != null) return DebugServer.Response.text(409, err[0] + "\n");
+                return DebugServer.Response.json(new JSONObject().put("ok", true).put("plan", plan)
+                        .put("replay", rp).put("palette", pal).toString());
             }
             default:
                 return DebugServer.Response.text(404, "not found\n");
@@ -2346,6 +2580,8 @@ public class MainActivity extends Activity {
         stopTalk("pause");
         paused = true;
         stopListen("pause");
+        // Test-only injector and replays: never left running behind a pause.
+        if (waveSynthetic || replay != null) waveInject("off");
         super.onPause();
     }
 

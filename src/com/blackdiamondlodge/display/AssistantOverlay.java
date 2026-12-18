@@ -53,6 +53,8 @@ final class AssistantOverlay extends FrameLayout {
         void micActive(boolean on);
         /** The visible mode changed (for logs). */
         void changed(AssistantOverlayState.Mode m);
+        /** The overlay started or stopped covering the page (and taking its taps). */
+        void blocking(boolean on);
     }
 
     static final int DIM = 0xc7080e16;
@@ -63,6 +65,8 @@ final class AssistantOverlay extends FrameLayout {
     static final int[] DAY = {0xfff8e9ff, 0xffb6b2ed, 0xffdeaac8, 0xffc3b6f1, 0xff7cc4ff, 0xffc9e9ff};
 
     final AssistantOverlayState state = new AssistantOverlayState();
+    /** Test only (/debug/wave palette=night|day): forces the palette; null follows the clock. */
+    static volatile String paletteOverride;
     final FrameStats stats = new FrameStats(AssistantOverlayState.Mode.values().length);
     private final Source source;
     private final Handler h = new Handler(Looper.getMainLooper());
@@ -81,6 +85,21 @@ final class AssistantOverlay extends FrameLayout {
     private volatile int recordingMode = -1;
     private String captionRaw;
     private int captionWidth;
+    /** What /status shows, replaced (never mutated) on the UI thread; read from any thread. */
+    private volatile Snapshot snapshot = new Snapshot(AssistantOverlayState.Mode.IDLE, false, false, false, false);
+
+    private static final class Snapshot {
+        final AssistantOverlayState.Mode mode;
+        final boolean visible, yielded, reduced, animating;
+
+        Snapshot(AssistantOverlayState.Mode mode, boolean visible, boolean yielded, boolean reduced, boolean animating) {
+            this.mode = mode;
+            this.visible = visible;
+            this.yielded = yielded;
+            this.reduced = reduced;
+            this.animating = animating;
+        }
+    }
 
     AssistantOverlay(Context c, Source source) {
         super(c);
@@ -145,7 +164,8 @@ final class AssistantOverlay extends FrameLayout {
 
     void wake() { state.wake(now()); update(); }
 
-    void wire(String s) { state.wire(s, now()); update(); }
+    /** Applied against a playback snapshot taken now, not the last frame's. */
+    void wire(String s) { state.wire(s, source.audible(), now()); update(); }
 
     void transcript(boolean user, String text) { state.transcript(user, text, now()); update(); }
 
@@ -201,13 +221,30 @@ final class AssistantOverlay extends FrameLayout {
             if (!looping) drawFrame(now, 0);
         }
         schedule(now);
+        snap();
+    }
+
+    /** Publishes the /status snapshot (UI thread). */
+    private void snap() {
+        Snapshot s = snapshot;
+        AssistantOverlayState.Mode m = state.mode();
+        boolean vis = getVisibility() == VISIBLE;
+        if (s.mode != m || s.visible != vis || s.yielded != state.yielded() || s.reduced != state.reduced() || s.animating != looping) {
+            snapshot = new Snapshot(m, vis, state.yielded(), state.reduced(), looping);
+        }
+    }
+
+    /** The overlay is up and taking taps (UI thread). */
+    boolean blocking() {
+        return shown;
     }
 
     private void show(long now) {
         shown = true;
         shownAt = now;
         int hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
-        palette = hour >= 18 || hour < 6 ? NIGHT : DAY;
+        String force = paletteOverride;
+        palette = force != null ? ("night".equals(force) ? NIGHT : DAY) : hour >= 18 || hour < 6 ? NIGHT : DAY;
         name.setTextColor(palette[4]);
         role.setTextColor(palette[5]);
         wave.palette(palette);
@@ -217,12 +254,14 @@ final class AssistantOverlay extends FrameLayout {
         alpha = -1;
         setVisibility(VISIBLE);
         bringToFront();
+        source.blocking(true);
     }
 
     private void hide() {
         shown = false;
         stopLoop();
         setVisibility(GONE);
+        source.blocking(false);
     }
 
     private void caption() {
@@ -359,7 +398,7 @@ final class AssistantOverlay extends FrameLayout {
         if (m >= 0) stats.record(m, FrameStats.TOTAL, totalNs);
     }
 
-    /** Mode, yield and per-mode frame pacing for /status. */
+    /** Mode, yield and per-mode frame pacing for /status: any thread (the snapshot and the synchronized stats only). */
     JSONObject json() throws Exception {
         JSONObject per = new JSONObject();
         for (AssistantOverlayState.Mode m : AssistantOverlayState.Mode.values()) {
@@ -382,9 +421,10 @@ final class AssistantOverlay extends FrameLayout {
                     .put("work_p99_ms", r2(stats.percentileMs(i, FrameStats.WORK, 99)))
                     .put("work_max_ms", r2(stats.maxMs(i, FrameStats.WORK))));
         }
-        return new JSONObject().put("mode", state.mode().name().toLowerCase(java.util.Locale.US))
-                .put("visible", getVisibility() == VISIBLE).put("yielded", state.yielded())
-                .put("reduced_motion", state.reduced()).put("animating", looping)
+        Snapshot s = snapshot;
+        return new JSONObject().put("mode", s.mode.name().toLowerCase(java.util.Locale.US))
+                .put("visible", s.visible).put("yielded", s.yielded)
+                .put("reduced_motion", s.reduced).put("animating", s.animating)
                 .put("frames", per);
     }
 
@@ -426,6 +466,7 @@ final class AssistantOverlay extends FrameLayout {
     protected void onDetachedFromWindow() {
         stopLoop();
         h.removeCallbacks(ticker);
+        snap();
         super.onDetachedFromWindow();
     }
 

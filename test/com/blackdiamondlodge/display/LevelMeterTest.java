@@ -9,6 +9,7 @@ public final class LevelMeterTest {
         pcmWindows();
         smoothing();
         staleAndClear();
+        generations();
         playbackLevels();
         System.out.println("LevelMeterTest: " + passed + " passed");
     }
@@ -28,6 +29,7 @@ public final class LevelMeterTest {
     /** 16 kHz mic, 40 ms windows: one level per 640 samples, published with the producer's time. */
     private static void pcmWindows() {
         LevelMeter m = new LevelMeter(16000, 40);
+        m.setActive(true);
         byte[] loud = pcm(640, 8000);
         m.pcm(loud, 0, loud.length - 2, 100);
         eq("partial window publishes nothing", m.raw(100), 0f);
@@ -92,6 +94,63 @@ public final class LevelMeterTest {
         a.setActive(false);
         eq("inactive", a.active(), false);
         eq("deactivate clears", a.smoothed(310), 0f);
+    }
+
+    /**
+     * Turns don't leak into each other: a loud partial window from one turn is
+     * dropped at the next activation, and a level computed before a clear or a
+     * deactivation is never published after it.
+     */
+    private static void generations() {
+        LevelMeter m = new LevelMeter(16000, 40);
+        m.setActive(true);
+        byte[] loud = pcm(600, 12000);
+        m.pcm(loud, 0, loud.length, 100);  // 600 of 640 samples: a partial window
+        eq("partial window unpublished", m.raw(100), 0f);
+        m.setActive(false);
+        m.setActive(true);                 // the next turn
+        byte[] quiet = pcm(40, 0);
+        m.pcm(quiet, 0, quiet.length, 200);
+        eq("old partial window not completed by the next turn", m.raw(200), 0f);
+        byte[] rest = pcm(600, 0);
+        m.pcm(rest, 0, rest.length, 240);
+        eq("next turn's first window is its own", m.raw(240), 0f);
+
+        // The same with a clear (speak_stop) between the windows.
+        LevelMeter c = new LevelMeter(24000, 20);
+        c.setActive(true);
+        byte[] l2 = pcm(400, 12000);
+        c.pcm(l2, 0, l2.length, 0);
+        c.clear();
+        byte[] q2 = pcm(480, 0);
+        c.pcm(q2, 0, q2.length, 20);
+        eq("clear drops the partial window", c.raw(20), 0f);
+
+        // A producer that captured its generation before a clear can't publish after it.
+        LevelMeter p = new LevelMeter(16000, 40);
+        p.setActive(true);
+        int g = p.generation();
+        eq("current generation publishes", p.publishIf(g, true, .7f, 10), true);
+        eq("published", p.raw(10), .7f);
+        p.clear();
+        eq("stale generation rejected", p.publishIf(g, true, .9f, 20), false);
+        eq("nothing after the clear", p.raw(20), 0f);
+        int g2 = p.generation();
+        p.setActive(false);
+        eq("deactivation rejects", p.publishIf(g2, true, .9f, 30), false);
+        eq("inactive: pcm publishes nothing", pcmLevel(p, 40), 0f);
+        // The playback meter publishes against its segment's generation, active or not.
+        LevelMeter q = new LevelMeter(24000, 20);
+        int gq = q.generation();
+        eq("needActive=false publishes", q.publishIf(gq, false, .5f, 0), true);
+        eq("needActive=true needs active", q.publishIf(gq, true, .5f, 0), false);
+    }
+
+    /** One full loud window through pcm(); the raw level after it. */
+    private static float pcmLevel(LevelMeter m, long now) {
+        byte[] w = pcm(640, 12000);
+        m.pcm(w, 0, w.length, now);
+        return m.raw(now);
     }
 
     /** The level at the playback head, not at the write position; drained -> silence. */

@@ -10,6 +10,7 @@ public final class AssistantOverlayStateTest {
         ordering();
         wakeTimeout();
         drainRule();
+        wireSnapshot();
         endAndFade();
         reducedMotion();
         offlineAndError();
@@ -28,19 +29,19 @@ public final class AssistantOverlayStateTest {
         eq("wake status", s.status(), "Getting ready\u2026");
         eq("wake mic on", s.micActive(), true);
         // The app says listening during the swell: the swell finishes first.
-        s.wire("listening", 1200);
+        s.wire("listening", s.audible(), 1200);
         eq("swell not cut by listening", s.mode(), Mode.WAKE);
         s.tick(1000 + AssistantOverlayState.WAKE_MS - 1);
         eq("still swelling", s.mode(), Mode.WAKE);
         s.tick(1000 + AssistantOverlayState.WAKE_MS);
         eq("listening after swell", s.mode(), Mode.LISTENING);
         eq("listening moves", s.moving(2000), true);
-        s.wire("thinking", 3000);
+        s.wire("thinking", s.audible(), 3000);
         eq("thinking", s.mode(), Mode.THINKING);
         eq("thinking mic off", s.micActive(), false);
-        s.wire("speaking", 4000);
+        s.wire("speaking", s.audible(), 4000);
         eq("speaking", s.mode(), Mode.SPEAKING);
-        s.wire("idle", 6000);
+        s.wire("idle", s.audible(), 6000);
         eq("idle -> end", s.mode(), Mode.END);
         s.conversationEnd("done", null, 6010);
         eq("plain end stays end", s.mode(), Mode.END);
@@ -49,7 +50,7 @@ public final class AssistantOverlayStateTest {
         // Thinking during the swell cuts it short.
         AssistantOverlayState t = new AssistantOverlayState();
         t.wake(0);
-        t.wire("thinking", 300);
+        t.wire("thinking", t.audible(), 300);
         eq("thinking cuts swell", t.mode(), Mode.THINKING);
 
         // A second wake mid-conversation doesn't restart it.
@@ -58,19 +59,19 @@ public final class AssistantOverlayStateTest {
 
         // No wake (talk started elsewhere): a wire state alone shows the overlay.
         AssistantOverlayState u = new AssistantOverlayState();
-        u.wire("listening", 0);
+        u.wire("listening", u.audible(), 0);
         eq("wire alone shows", u.mode(), Mode.LISTENING);
-        u.wire("idle", 10);
+        u.wire("idle", u.audible(), 10);
         eq("listening -> idle ends", u.mode(), Mode.END);
         AssistantOverlayState v = new AssistantOverlayState();
-        v.wire("idle", 0);
+        v.wire("idle", v.audible(), 0);
         eq("idle from idle stays idle", v.mode(), Mode.IDLE);
     }
 
     private static Mode wireUnknown() {
         AssistantOverlayState s = new AssistantOverlayState();
-        s.wire("listening", 0);
-        s.wire("dancing", 1);
+        s.wire("listening", s.audible(), 0);
+        s.wire("dancing", s.audible(), 1);
         return s.mode();
     }
 
@@ -89,7 +90,7 @@ public final class AssistantOverlayStateTest {
 
         AssistantOverlayState t = new AssistantOverlayState();
         t.wake(0);
-        t.wire("listening", 100);
+        t.wire("listening", t.audible(), 100);
         t.tick(AssistantOverlayState.WAKE_MS);
         t.tick(60_000);
         eq("answered wake never times out", t.mode(), Mode.LISTENING);
@@ -100,7 +101,7 @@ public final class AssistantOverlayStateTest {
     private static void drainRule() {
         AssistantOverlayState s = speaking();
         s.playback(true, 5000);
-        s.wire("listening", 5100);
+        s.wire("listening", s.audible(), 5100);
         eq("listening waits for drain", s.mode(), Mode.SPEAKING);
         s.playback(true, 5200);
         eq("still draining", s.mode(), Mode.SPEAKING);
@@ -109,14 +110,14 @@ public final class AssistantOverlayStateTest {
 
         s = speaking();
         s.playback(true, 5000);
-        s.wire("thinking", 5100);
+        s.wire("thinking", s.audible(), 5100);
         eq("thinking waits for drain", s.mode(), Mode.SPEAKING);
         s.playback(false, 5300);
         eq("drained -> thinking", s.mode(), Mode.THINKING);
 
         s = speaking();
         s.playback(true, 5000);
-        s.wire("idle", 5100);
+        s.wire("idle", s.audible(), 5100);
         eq("idle waits for drain", s.mode(), Mode.SPEAKING);
         // speak_stop: the player flushes and reports silence at once.
         s.playback(false, 5150);
@@ -124,7 +125,7 @@ public final class AssistantOverlayStateTest {
 
         s = speaking();
         s.playback(true, 5000);
-        s.wire("speaking", 5100);
+        s.wire("speaking", s.audible(), 5100);
         eq("speaking again stays", s.mode(), Mode.SPEAKING);
         s.playback(false, 5200);
         eq("drain while wire speaking stays", s.mode(), Mode.SPEAKING);
@@ -132,7 +133,7 @@ public final class AssistantOverlayStateTest {
         // Silence before the wire changes: the change applies at once.
         s = speaking();
         s.playback(false, 5000);
-        s.wire("listening", 5100);
+        s.wire("listening", s.audible(), 5100);
         eq("silent -> listening now", s.mode(), Mode.LISTENING);
 
         // conversation_end tears playback down: no waiting.
@@ -143,10 +144,37 @@ public final class AssistantOverlayStateTest {
         eq("teardown clears audible", s.audible(), false);
     }
 
+    /**
+     * A wire state applies against playback as it is now, not as the last frame
+     * saw it: audio queued since (no frame in between) still holds the reply.
+     */
+    private static void wireSnapshot() {
+        AssistantOverlayState s = speaking();
+        s.playback(false, 1000);  // the last frame: nothing queued yet
+        // speak_start + audio arrive, then the wire says idle before any frame runs.
+        s.wire("idle", true, 1010);
+        eq("queued audio holds speaking", s.mode(), Mode.SPEAKING);
+        eq("snapshot taken", s.audible(), true);
+        s.playback(false, 1400);
+        eq("drained -> end", s.mode(), Mode.END);
+
+        // And the other way: the frame saw audio, but it was flushed before the wire event.
+        s = speaking();
+        s.playback(true, 1000);
+        s.wire("listening", false, 1010);
+        eq("flushed audio doesn't hold", s.mode(), Mode.LISTENING);
+
+        // Draining reply, wire listening, still audible at that moment.
+        s = speaking();
+        s.playback(true, 1000);
+        s.wire("listening", true, 1500);
+        eq("draining holds", s.mode(), Mode.SPEAKING);
+    }
+
     private static AssistantOverlayState speaking() {
         AssistantOverlayState s = new AssistantOverlayState();
-        s.wire("listening", 0);
-        s.wire("speaking", 1000);
+        s.wire("listening", s.audible(), 0);
+        s.wire("speaking", s.audible(), 1000);
         return s;
     }
 
@@ -154,7 +182,7 @@ public final class AssistantOverlayStateTest {
     private static void endAndFade() {
         AssistantOverlayState s = speaking();
         s.transcript(false, "It will snow tonight.", 1100);
-        s.wire("idle", 2000);
+        s.wire("idle", s.audible(), 2000);
         eq("end", s.mode(), Mode.END);
         eq("end status", s.status(), "Conversation ended");
         eq("end keeps reply", s.text(), "It will snow tonight.");
@@ -174,7 +202,7 @@ public final class AssistantOverlayStateTest {
         eq("no timer when idle", s.nextChangeMs(5000), -1L);
         // A wake during the fade starts over.
         AssistantOverlayState t = speaking();
-        t.wire("idle", 2000);
+        t.wire("idle", t.audible(), 2000);
         t.wake(2000 + hold + 100);
         eq("wake during fade", t.mode(), Mode.WAKE);
         eq("wake clears caption", t.text(), null);
@@ -185,7 +213,7 @@ public final class AssistantOverlayStateTest {
         AssistantOverlayState s = speaking();
         s.setReduced(true);
         eq("reduced speaking still", s.moving(1100), false);
-        s.wire("idle", 2000);
+        s.wire("idle", s.audible(), 2000);
         long hold = AssistantOverlayState.END_HOLD_MS;
         eq("reduced: full during hold", s.opacity(2000 + hold - 1), 1f);
         eq("reduced: no fade", s.opacity(2000 + hold), 0f);
@@ -204,21 +232,24 @@ public final class AssistantOverlayStateTest {
         eq("offline no role", s.role(), null);
         eq("offline is a still line", s.moving(200), false);
         long notice = AssistantOverlayState.NOTICE_MS, fade = AssistantOverlayState.FADE_MS;
-        eq("offline next change", s.nextChangeMs(100), notice + fade);
+        // One timer to the fade's start (the notice is still), then the fade.
+        eq("offline next change = fade start", s.nextChangeMs(100), notice);
+        eq("offline still just before the fade", s.moving(100 + notice - 1), false);
+        eq("offline fade timer", s.nextChangeMs(100 + notice), fade);
         eq("offline fades at the end", s.moving(100 + notice + 1), true);
         s.tick(100 + notice + fade);
         eq("offline -> idle", s.mode(), Mode.IDLE);
 
         s = new AssistantOverlayState();
-        s.wire("listening", 0);
+        s.wire("listening", s.audible(), 0);
         s.conversationEnd("busy", null, 100);
         eq("busy -> offline", s.mode(), Mode.OFFLINE);
         eq("busy default text", s.text(), AssistantOverlayState.OFFLINE_DEFAULT);
 
         s = new AssistantOverlayState();
-        s.wire("listening", 0);
-        s.wire("thinking", 50);
-        s.wire("idle", 90);
+        s.wire("listening", s.audible(), 0);
+        s.wire("thinking", s.audible(), 50);
+        s.wire("idle", s.audible(), 90);
         s.conversationEnd("error", "Sorry, I can't reach the assistant right now.", 100);
         eq("error with message", s.mode(), Mode.ERROR);
         eq("error status", s.status(), "Juniper couldn\u2019t answer");
@@ -258,7 +289,7 @@ public final class AssistantOverlayStateTest {
         eq("yielded hides", s.visible(1100), false);
         eq("yielded doesn't animate", s.moving(1100), false);
         eq("yielded keeps state", s.mode(), Mode.SPEAKING);
-        s.wire("thinking", 1200);
+        s.wire("thinking", s.audible(), 1200);
         eq("state follows while yielded", s.mode(), Mode.THINKING);
         s.setYielded(false);
         eq("back after yield", s.visible(1300), true);

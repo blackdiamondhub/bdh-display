@@ -55,6 +55,7 @@ final class WaveGeometry {
      */
     void frame(AssistantOverlayState.Mode mode, long ms, float tSec, float level, boolean reduced, float dtMs) {
         float targetAmp, targetCenter = .32f, speed = 0;
+        boolean still = false;
         ribbons = true;
         lineAlpha = .94f;
         switch (mode) {
@@ -87,9 +88,15 @@ final class WaveGeometry {
             default: // OFFLINE, ERROR, IDLE: a still line
                 targetAmp = 0;
                 ribbons = false;
+                still = true;
                 lineAlpha = mode == AssistantOverlayState.Mode.IDLE ? .94f : .6f;
         }
-        if (reduced) {
+        if (still) {
+            // Drawn once on entry with no frame loop after it, so no ease: flat at once,
+            // never a frozen moment of the moving ribbon.
+            amp = targetAmp;
+            center = targetCenter;
+        } else if (reduced) {
             phase = mode == AssistantOverlayState.Mode.WAKE ? 1.2f
                     : mode == AssistantOverlayState.Mode.THINKING ? 1.5f : 0f;
             amp = targetAmp;

@@ -84,9 +84,14 @@ final class AssistantOverlayState {
         role = text = null;
     }
 
-    /** A wire {@code state} message. Unknown values are ignored. */
-    void wire(String state, long now) {
+    /**
+     * A wire {@code state} message, with whether the reply is audible right now
+     * (a fresh playback snapshot, not the last frame's: the drain rule must see
+     * audio queued since). Unknown values are ignored.
+     */
+    void wire(String state, boolean audibleNow, long now) {
         if (!("idle".equals(state) || "listening".equals(state) || "thinking".equals(state) || "speaking".equals(state))) return;
+        audible = audibleNow;
         wire = state;
         if (!"idle".equals(state)) {
             if (!active() && mode != Mode.WAKE) wakeAt = now;
@@ -182,7 +187,10 @@ final class AssistantOverlayState {
             case WAKE: return Math.max(0, WAKE_MS - t);
             case LISTENING: return wireSeen ? -1 : Math.max(0, wakeAt + WAKE_TIMEOUT_MS - now);
             case END: return Math.max(0, END_HOLD_MS + (reduced ? 0 : FADE_MS) - t);
-            case OFFLINE: case ERROR: return Math.max(0, NOTICE_MS + (reduced ? 0 : FADE_MS) - t);
+            case OFFLINE: case ERROR:
+                // The notice is still: one timer to the fade's start, then the loop runs the fade.
+                if (!reduced && t < NOTICE_MS) return NOTICE_MS - t;
+                return Math.max(0, NOTICE_MS + (reduced ? 0 : FADE_MS) - t);
             default: return -1;
         }
     }

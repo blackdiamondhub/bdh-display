@@ -78,6 +78,17 @@ public final class WaveGeometryTest {
         boolean same = true;
         for (int i = 0; i < a.length; i++) same &= a[i] == g.primary[i];
         eq("reduced motion is fixed", same, true);
+        // A notice entered from a moving wave is drawn once with no frames after it:
+        // that one frame must already be the flat line, not an eased moment of the ribbon.
+        for (Mode notice : new Mode[] {Mode.OFFLINE, Mode.ERROR}) {
+            g.reset();
+            for (int f = 0; f < 60; f++) g.frame(Mode.LISTENING, f * 16L, f * .016f, 1f, false, 16);
+            eq("moving before " + notice, spread(g.primary) > 60f, true);
+            g.frame(notice, 0, 1f, 0f, false, 16);
+            eq(notice + " flat on its first frame", spread(g.primary), 0f);
+            eq(notice + " amp 0 at once", g.amp, 0f);
+            eq(notice + " line only", g.ribbons, false);
+        }
 
         System.out.println("WaveGeometryTest: " + passed + " passed");
     }

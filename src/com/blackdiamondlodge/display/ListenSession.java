@@ -302,6 +302,8 @@ final class ListenSession {
                     continue;
                 }
             }
+            // Only while the overlay wants it; pcm() itself drops a window from an earlier turn and
+            // publishes nothing once deactivated, so a race with setActive(false) can't leak a level.
             if (meter.active()) meter.pcm(buf, 0, n, SystemClock.uptimeMillis());
             long now = SystemClock.elapsedRealtime();
             if (now - lastLevel >= LEVEL_MS) {
