@@ -10,7 +10,34 @@ public final class OverlayYieldTest {
         ordinaryLoadsDontYield();
         alertOpenClose();
         voiceOpen();
+        redirectedVoiceOpen();
         System.out.println("OverlayYieldTest: " + passed + " passed");
+    }
+
+    /**
+     * What WebView does on the device (Android 9): the ticket's 302 is never seen by
+     * onPageStarted, which gets only the final URL. The kiosk passes the ticket request
+     * (shouldInterceptRequest) as assistRequested, then the page start as usual.
+     */
+    private static void redirectedVoiceOpen() {
+        OverlayYield y = new OverlayYield();
+        y.pageStarted(HUB + "/apps/weather/", true);
+        y.pageFinished(HUB + "/apps/weather/");
+        eq("ordinary visit to the app page", y.yielded(), false);
+        y.assistRequested(true);
+        y.pageStarted(HUB + "/apps/weather/", true);  // the redirect target, same page as before
+        eq("ticket request yields though only the final URL is reported", y.yielded(), true);
+        y.pageFinished(HUB + "/apps/weather/");
+        y.pageStarted(HUB + "/apps/weather/", true);
+        y.pageFinished(HUB + "/apps/weather/");
+        eq("reload keeps it", y.yielded(), true);
+        y.pageStarted(HUB + "/", true);
+        eq("leaving ends it", y.yielded(), false);
+
+        y = new OverlayYield();
+        y.assistRequested(false);
+        y.pageStarted(HUB + "/apps/weather/", false);
+        eq("ticket request with no conversation", y.yielded(), false);
     }
 
     private static void paths() {

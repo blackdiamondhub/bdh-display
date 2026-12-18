@@ -46,17 +46,25 @@ final class OverlayYield {
     void pageStarted(String url, boolean conversation) {
         alert = false;
         if (isAssistOpen(url)) {
-            if (conversation) {
-                action = true;
-                awaitingLand = true;
-                actionPath = null;
-            }
+            assistRequested(conversation);
             return;
         }
         if (action && !awaitingLand && !samePath(path(url), actionPath)) {
             action = false;
             actionPath = null;
         }
+    }
+
+    /**
+     * The main frame requested a ticket URL (a voice "open"). WebView reports a
+     * server redirect to {@link #pageStarted} with the final URL only, so the
+     * kiosk passes the request itself here, before the landing page starts.
+     */
+    void assistRequested(boolean conversation) {
+        if (!conversation) return;
+        action = true;
+        awaitingLand = true;
+        actionPath = null;
     }
 
     /** A main-frame load finished: the first page after the ticket is the action screen. */

@@ -229,7 +229,8 @@ It replaces the old bottom pill and the wake border flash. Taps don't reach the 
 - It yields (hides fully, no indicator, state kept; back as it is when the takeover closes) while a
   hub alert or a voice "show" screen is open (`bdh:alert-show` / `bdh:alert-close`,
   `BDHDisplay.assistantYield`; a new page load drops the old document's alert), and while a voice
-  "open" screen is up: the hub navigates through `/hub/api/assist/<ticket>/`, and the overlay stays
+  "open" screen is up: the hub navigates through `/hub/api/assist/<ticket>/` (seen as the main-frame
+  request, since WebView reports only the redirect target to `onPageStarted`), and the overlay stays
   hidden on the page that lands (reloads included) until the page goes elsewhere or the
   conversation is over (`OverlayYield`). Other page loads (a reload, the screensaver going home, a
   hub self-reload) don't hide it.
