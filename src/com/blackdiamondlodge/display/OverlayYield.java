@@ -10,19 +10,25 @@ package com.blackdiamondlodge.display;
  * <li>An alert (hub alerts.js {@code bdh:alert-show} / {@code bdh:alert-close},
  * which a voice "show" also uses). It belongs to its document: a new page load
  * resets it.</li>
- * <li>A voice-opened screen: the hub's voice "open" navigates through
- * {@code /hub/api/assist/<ticket>/}, which redirects to the app page. That
- * ticket URL is the explicit signal. The yield lasts while that page is up
+ * <li>A voice-opened screen. The hub's voice "open" navigates through
+ * {@code /hub/api/assist/<ticket>/?nav=1}; a redeemed ticket redirects to the
+ * page with the {@link #MARKER} fragment, a refused one back to where the
+ * screen was (no marker). WebView reports a server redirect to onPageStarted
+ * with the final URL only (fragment included, checked on the Android 9 Connect
+ * display), so the marker on the landing URL is the one positive signal that a
+ * voice "open" succeeded: an ordinary load that supersedes the ticket request,
+ * and a refused ticket, carry none. The yield lasts while that page is up
  * (reloads included) and ends when the page goes elsewhere or the conversation
- * is over.</li>
+ * is over. The kiosk strips the marker once the page has loaded.</li>
  * </ul>
  * Any other page load (a reload, the screensaver's return home, a hub update's
  * self-reload) does not hide the overlay.
  */
 final class OverlayYield {
-    static final String ASSIST_PREFIX = "/hub/api/assist/";
+    /** The fragment the hub's ticket redirect adds to a whole-page voice "open". */
+    static final String MARKER = "#bdh-assist";
 
-    private boolean alert, action, awaitingLand;
+    private boolean alert, action;
     private String actionPath;
 
     /** The overlay should be hidden. */
@@ -42,51 +48,33 @@ final class OverlayYield {
     /**
      * A main-frame load started (or redirected). The outgoing document's alert
      * is gone. {@code conversation}: the overlay is showing a conversation.
+     * Returns true when this is a voice-opened page that now hides the overlay.
      */
-    void pageStarted(String url, boolean conversation) {
+    boolean pageStarted(String url, boolean conversation) {
         alert = false;
-        if (isAssistOpen(url)) {
-            assistRequested(conversation);
-            return;
+        String p = path(url);
+        if (conversation && hasMarker(url) && p != null) {
+            action = true;
+            actionPath = p;
+            return true;
         }
-        if (action && !awaitingLand && !samePath(path(url), actionPath)) {
+        if (action && !samePath(p, actionPath)) {
             action = false;
             actionPath = null;
         }
-    }
-
-    /**
-     * The main frame requested a ticket URL (a voice "open"). WebView reports a
-     * server redirect to {@link #pageStarted} with the final URL only, so the
-     * kiosk passes the request itself here, before the landing page starts.
-     */
-    void assistRequested(boolean conversation) {
-        if (!conversation) return;
-        action = true;
-        awaitingLand = true;
-        actionPath = null;
-    }
-
-    /** A main-frame load finished: the first page after the ticket is the action screen. */
-    void pageFinished(String url) {
-        if (action && awaitingLand && !isAssistOpen(url)) {
-            awaitingLand = false;
-            actionPath = path(url);
-        }
+        return false;
     }
 
     /** The overlay went idle: a voice-opened screen no longer hides the next conversation. */
     void conversationOver() {
         action = false;
-        awaitingLand = false;
         actionPath = null;
     }
 
-    static boolean isAssistOpen(String url) {
-        String p = path(url);
-        return p != null && p.startsWith(ASSIST_PREFIX);
+    /** The URL ends in the hub's voice-open marker fragment. */
+    static boolean hasMarker(String url) {
+        return url != null && url.endsWith(MARKER);
     }
-
     /** The path of an absolute or relative URL (no query or fragment), or null. */
     static String path(String url) {
         if (url == null) return null;

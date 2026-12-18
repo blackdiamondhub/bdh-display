@@ -207,7 +207,8 @@ final class AssistantOverlay extends FrameLayout {
         AssistantOverlayState.Mode m = state.mode();
         boolean vis = state.visible(now);
         if (vis && !shown) show(now);
-        if (m != shownMode) {
+        boolean changed = m != shownMode;
+        if (changed) {
             shownMode = m;
             source.micActive(state.micActive());
             source.changed(m);
@@ -218,7 +219,8 @@ final class AssistantOverlay extends FrameLayout {
             if (shown) hide();
         } else {
             setAlphaIfChanged(state.opacity(now));
-            if (!looping) drawFrame(now, 0);
+            // Before schedule() may stop the loop: a notice entered from a moving wave draws its flat line now.
+            if (OverlayFrames.drawOnUpdate(looping, changed, state.moving(now))) drawFrame(now, 0);
         }
         schedule(now);
         snap();

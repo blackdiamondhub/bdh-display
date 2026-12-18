@@ -165,10 +165,9 @@ public class MainActivity extends Activity {
     private volatile AssistantOverlay juniper;
     /** Yield to the page: an alert is up or a voice "open" screen is showing (UI thread). */
     private final OverlayYield overlayYield = new OverlayYield();
-    /** When the main frame last requested a ticket URL (uptime ms; 0 none). Set on the network thread. */
-    private volatile long assistRequestAt;
-    /** A ticket request older than this when the next page starts didn't lead to it. */
-    private static final long ASSIST_LAND_MS = 15_000;
+    /** Removes the hub's one-shot #bdh-assist landing marker from the address (keeps history state). */
+    private static final String STRIP_MARKER_JS = "(function(){try{if(location.hash==='"
+            + OverlayYield.MARKER + "')history.replaceState(history.state,'',location.pathname+location.search);}catch(e){}})();";
     /** Test-only state injector (POST /debug/wave): synthetic levels instead of the meters. */
     private volatile boolean waveSynthetic;
     private volatile boolean synthAudible;
@@ -1433,22 +1432,7 @@ public class MainActivity extends Activity {
     private class Client extends WebViewClient {
         @Override
         public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
-            noteAssistRequest(r);
             return false;
-        }
-
-        /** Observes only (returns null): the one place a redirected ticket URL is visible. Network thread. */
-        @Override
-        public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
-            noteAssistRequest(r);
-            return null;
-        }
-
-        private void noteAssistRequest(WebResourceRequest r) {
-            if (r != null && r.isForMainFrame() && r.getUrl() != null
-                    && OverlayYield.isAssistOpen(r.getUrl().toString())) {
-                assistRequestAt = SystemClock.uptimeMillis();
-            }
         }
 
         @Override
@@ -1459,15 +1443,9 @@ public class MainActivity extends Activity {
             wallBridge.pageStarted();
             closeWallPort();
             log("page started " + url);
-            // A voice "open" requested /hub/api/assist/<ticket>/; WebView reports only where it redirected to.
-            long at = assistRequestAt;
-            assistRequestAt = 0;
-            if (at != 0 && SystemClock.uptimeMillis() - at < ASSIST_LAND_MS) {
-                log("assistant overlay: voice-opened page");
-                overlayYield.assistRequested(overlayActive());
-            }
-            // The old document's alert is gone; only a voice "open" (the assist ticket) yields for its page.
-            overlayYield.pageStarted(url, overlayActive());
+            // The old document's alert is gone. Only a redeemed voice "open" yields: the hub's
+            // ticket redirect lands on the page with the #bdh-assist marker (OverlayYield).
+            if (overlayYield.pageStarted(url, overlayActive())) log("assistant overlay: voice-opened page");
             applyYield();
         }
 
@@ -1479,8 +1457,9 @@ public class MainActivity extends Activity {
                 retryDelayMs = 5_000;
                 wallScreenPageLoaded(v, url);
                 v.evaluateJavascript(YIELD_JS, null);
-                overlayYield.pageFinished(url);
-                applyYield();
+                // One-shot marker: drop it from the address so a later reload (say, in the
+                // next conversation) isn't taken for a new voice "open".
+                if (OverlayYield.hasMarker(url)) v.evaluateJavascript(STRIP_MARKER_JS, null);
                 if (juniper != null && juniper.blocking()) v.evaluateJavascript(blockJs(true), null);
             }
         }

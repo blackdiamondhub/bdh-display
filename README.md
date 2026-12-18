@@ -229,14 +229,19 @@ It replaces the old bottom pill and the wake border flash. Taps don't reach the 
 - It yields (hides fully, no indicator, state kept; back as it is when the takeover closes) while a
   hub alert or a voice "show" screen is open (`bdh:alert-show` / `bdh:alert-close`,
   `BDHDisplay.assistantYield`; a new page load drops the old document's alert), and while a voice
-  "open" screen is up: the hub navigates through `/hub/api/assist/<ticket>/` (seen as the main-frame
-  request, since WebView reports only the redirect target to `onPageStarted`), and the overlay stays
-  hidden on the page that lands (reloads included) until the page goes elsewhere or the
-  conversation is over (`OverlayYield`). Other page loads (a reload, the screensaver going home, a
-  hub self-reload) don't hide it.
+  "open" screen is up: the hub navigates through `/hub/api/assist/<ticket>/?nav=1`, and a redeemed
+  ticket redirects to the page with a `#bdh-assist` fragment (WebView reports only the redirect
+  target to `onPageStarted`, fragment included). That marker is the only signal: a refused ticket
+  (sent back to the referrer or `/`) and any load that supersedes the request carry none. The
+  kiosk strips the marker after load (`history.replaceState`), and the overlay stays hidden on that
+  page (reloads included) until the page goes elsewhere or the conversation is over
+  (`OverlayYield`). Needs the hub's marker (BlackDiamondHub `hub/views.py` `assist_page`); without
+  it a voice "open" doesn't hide the overlay. Other page loads (a reload, the screensaver going
+  home, a hub self-reload) don't hide it.
 - While it takes the taps it hides the page's own tap prompt (the screensaver's "Tap anywhere"):
   class `bdh-juniper-on` on the root element plus one injected style rule.
-- Offline and error draw a flat line once on entry (no ease from the moving wave), then one timer
+- Offline and error draw a flat line at once on entry, even when they replace a running frame loop
+  (no ease from the moving wave, no frozen ribbon; `OverlayFrames`), then one timer
   starts the fade.
 - Palette: day blush/lavender, night (18:00-06:00) dusty rose/soft gold.
 - Reduced motion (animator duration scale 0): fixed shapes, no fade.
