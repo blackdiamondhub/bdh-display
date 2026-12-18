@@ -3,6 +3,7 @@ package com.blackdiamondlodge.display;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioTrack;
+import android.os.SystemClock;
 
 import org.json.JSONObject;
 
@@ -23,12 +24,21 @@ final class AssistantPlayer {
     private static final int CHUNK = RATE * 2 / 20;
 
     private final PcmQueue queue = new PcmQueue(CAPACITY);
+    /** The reply's level at the playback head, for the overlay's wave (1.23). */
+    final LevelMeter meter = new LevelMeter(RATE, 20);
+    private final PlaybackLevels levels = new PlaybackLevels();
+    /** Longest wait for the track to play out after the queue drains. */
+    private static final long DRAIN_MAX_MS = 1500;
     private volatile AudioTrack track;
     private volatile boolean released;
     private Thread thread;
     private long segments, bytesIn, bytesPlayed, flushes, flushedBytes;
     private int underruns;
     private volatile boolean playing;
+    /** Bumped by flush(): the worker drops the segment's levels and skips the drain wait. */
+    private volatile int flushGen;
+    /** The head position when the segment started (worker thread). */
+    private long head0;
 
     /** speak_start: lazily opens the track and the playback thread. */
     synchronized void begin() {
@@ -55,17 +65,22 @@ final class AssistantPlayer {
 
     /** speak_stop: the user interrupted, drop all queued and buffered audio now. */
     void flush() {
+        flushGen++;
+        meter.clear();
         int n = queue.clear();
         AudioTrack t = track;
         if (t != null) {
             try { t.pause(); t.flush(); } catch (Exception ignored) { }
         }
+        playing = false;
         synchronized (this) { flushes++; flushedBytes += n; }
     }
 
     /** conversation_end / idle: stop and free the track. */
     void release() {
         released = true;
+        playing = false;
+        meter.clear();
         queue.close();
         Thread th;
         synchronized (this) { th = thread; }
@@ -76,6 +91,11 @@ final class AssistantPlayer {
         return released;
     }
 
+    /** Reply audio is queued, playing or still draining from the track (false after flush or release). */
+    boolean audible() {
+        return !released && (playing || queue.size() >= 2);
+    }
+
     private void run() {
         byte[] buf = new byte[CHUNK];
         try {
@@ -83,19 +103,39 @@ final class AssistantPlayer {
                 if (!queue.awaitStart(PREBUFFER, 500)) continue;
                 AudioTrack t = open();
                 if (t == null) { queue.clear(); continue; }
+                int gen = flushGen;
+                levels.reset();
+                head0 = head(t);
                 playing = true;
                 while (!released) {
-                    int n = queue.read(buf, buf.length, 100);
+                    int n = queue.read(buf, buf.length, 40);
                     if (n < 0) break;
+                    if (gen != flushGen) { gen = flushGen; levels.reset(); }
                     if (n == 0) {
+                        publish(t);
                         if (queue.drained()) break;
                         continue;
                     }
-                    if (t.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) t.play();
+                    if (t.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
+                        t.play();
+                        if (levels.written() == 0) head0 = head(t);
+                    }
                     int w = t.write(buf, 0, n);
-                    if (w > 0) synchronized (this) { bytesPlayed += w; }
+                    if (w > 0) {
+                        synchronized (this) { bytesPlayed += w; }
+                        levels.append(buf, 0, w);
+                    }
+                    publish(t);
                 }
-                // Plays out what the track still holds, then stops (no underrun noise between replies).
+                // speak_end: let the track play out what it holds before stopping, metering as it goes.
+                long until = SystemClock.uptimeMillis() + DRAIN_MAX_MS;
+                while (!released && gen == flushGen && SystemClock.uptimeMillis() < until
+                        && played(t) < levels.written()) {
+                    publish(t);
+                    Thread.sleep(20);
+                }
+                meter.clear();
+                // Stops after what the track still holds (no underrun noise between replies).
                 try { t.stop(); } catch (Exception ignored) { }
                 synchronized (this) { underruns = t.getUnderrunCount(); }
                 playing = false;
@@ -105,6 +145,7 @@ final class AssistantPlayer {
             DebugLog.w("assistant playback failed: " + e);
         } finally {
             playing = false;
+            meter.clear();
             AudioTrack t = track;
             track = null;
             if (t != null) {
@@ -112,6 +153,27 @@ final class AssistantPlayer {
                 t.release();
             }
         }
+    }
+
+    /** Frames the track has played (0 if it can't say). */
+    private static long head(AudioTrack t) {
+        try {
+            return t.getPlaybackHeadPosition() & 0xffffffffL;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    /** Frames of this segment played: the head since the segment started (re-based if the track reset it). */
+    private long played(AudioTrack t) {
+        long h = head(t);
+        if (h < head0) head0 = 0;
+        return h - head0;
+    }
+
+    /** The level of the block at the playback head, to the overlay. */
+    private void publish(AudioTrack t) {
+        meter.publish(levels.at(played(t)), SystemClock.uptimeMillis());
     }
 
     private AudioTrack open() {

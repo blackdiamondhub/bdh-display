@@ -38,6 +38,8 @@ final class ListenSession {
     }
 
     private static final long LEVEL_MS = 1000;
+    /** The assistant overlay's mic level (1.23): 40 ms windows (25 Hz), fed only while active. */
+    final LevelMeter meter = new LevelMeter(TalkSession.RATE, 40);
     /** How long to wait for the app's first message before giving up (mic still closed). */
     private static final long HELLO_WAIT_MS = 15_000;
 
@@ -300,6 +302,7 @@ final class ListenSession {
                     continue;
                 }
             }
+            if (meter.active()) meter.pcm(buf, 0, n, SystemClock.uptimeMillis());
             long now = SystemClock.elapsedRealtime();
             if (now - lastLevel >= LEVEL_MS) {
                 lastLevel = now;
