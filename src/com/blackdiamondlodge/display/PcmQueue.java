@@ -15,6 +15,8 @@ final class PcmQueue {
     private int head, size;
     private boolean ended, closed;
     private long dropped;
+    /** Bumped by {@link #clear}: audio read before a clear belongs to the old epoch. */
+    private int epoch, readEpoch;
 
     PcmQueue(int capacity) {
         buf = new byte[capacity];
@@ -53,7 +55,18 @@ final class PcmQueue {
         System.arraycopy(buf, 0, dst, first, n - first);
         head = (head + n) % buf.length;
         size -= n;
+        readEpoch = epoch;
         return n;
+    }
+
+    /** The epoch of the audio the last {@link #read} returned (one reader). */
+    synchronized int readEpoch() {
+        return readEpoch;
+    }
+
+    /** The current epoch: differs from {@link #readEpoch} once that audio was cleared. */
+    synchronized int epoch() {
+        return epoch;
     }
 
     /**
@@ -86,6 +99,7 @@ final class PcmQueue {
         int n = size;
         head = size = 0;
         ended = true;
+        epoch++;
         notifyAll();
         return n;
     }

@@ -47,6 +47,7 @@ GET  /screenshot?scale=0.5   JPEG of the window
 GET  /discover?secs=6        browse mDNS for hubs
 POST /eval /reload /navigate?url= /hub?url=    need the X-Debug-Token header
 POST /debug/stall?ms=N       [token] block the main thread N ms (1..60000, once per process)
+POST /debug/wave?mode=cycle  [token] test-only assistant overlay injector (see below)
 ```
 
 Since 1.22, the value of any secret-looking query parameter is
@@ -172,12 +173,11 @@ the app:
 - binary frames: reply audio, 24 kHz s16le mono.
 - `speak_start` / `speak_end`: bracket a reply's audio.
 - `speak_stop`: the user interrupted; drop all queued and buffered audio now.
-- `state` (`state`: `listening` / `thinking` / `speaking` / `idle`): drives a small pill at the
-  bottom centre (blue / amber / green dot).
-- `transcript` (`role`: `user` / `assistant`, `text`, `final`): a caption above the pill. User text
-  is italic grey; partial captions grow until the final one.
-- `conversation_end` (`reason`, optional `message`, e.g. `not_configured`): the pill fades out.
-  The `message`, if any, is shown for 4 s.
+- `state` (`state`: `listening` / `thinking` / `speaking` / `idle`): drives the assistant overlay
+  (below).
+- `transcript` (`role`: `user` / `assistant`, `text`, `final`): the overlay's caption. Partial
+  captions grow until the final one.
+- `conversation_end` (`reason`, optional `message`, e.g. `not_configured`): the overlay ends.
 
 The display sends `{"type":"end"}` to end a conversation. It does so when doorbell talk-back
 takes the mic or the activity pauses.
@@ -189,6 +189,7 @@ takes the mic or the activity pauses.
 - through a 30 s queue that drops audio beyond it, so the socket reader never blocks;
 - with a 150 ms jitter buffer before each reply;
 - flushing on `speak_stop`;
+- after `speak_end`, letting the track play out what it holds (up to 1.5 s) before stopping;
 - releasing the track at the end of the conversation.
 
 The mic also enables `AcousticEchoCanceler` when the platform has it. Every assistant message is
@@ -202,6 +203,83 @@ also dispatched to the page as a `bdh-assistant` DOM event (`detail` = the messa
 - `playback`: received, played, queued, dropped and flushed ms, segments, flushes and underruns.
 
 The assistant's volume follows the voice-call stream, not the media stream.
+
+### Assistant overlay (1.23)
+
+While the assistant is active the display shows a full-screen native overlay (`AssistantOverlay`,
+issue #18) above the page: a flat dim layer, "JUNIPER" and a status line at about a third of the
+height, a ribbon wave across 74 % of the width at mid-screen, and a caption card below it
+(You / Juniper, 34 px, up to 3 lines, the start trimmed with "…"; hidden until there is text).
+It replaces the old bottom pill and the wake border flash. Taps don't reach the page under it.
+
+| Mode | When | Wave |
+|---|---|---|
+| wake | a `wake` on the listen socket | one swell (850 ms), "Getting ready…" |
+| listening | wire `listening` | follows the mic, settles flat in silence |
+| thinking | wire `thinking` | slow shallow ripple, not mic-driven |
+| speaking | wire `speaking` | follows the reply as it plays |
+| end | wire `idle` / `conversation_end` | settles; holds the last caption 900 ms, fades 350 ms |
+| offline | `conversation_end` `not_configured` / `busy`, or the socket drops | still line, "Juniper is unavailable" + the app's message |
+| error | any other `conversation_end` with a `message` | still line, "Juniper couldn't answer / Try asking again." |
+
+- Wake with no answer from the app in 6 s (assistant off) ends quietly.
+- While the reply is still audible, a `listening`, `thinking` or `idle` waits: the wave doesn't flip
+  back to the mic while the reply drains. `speak_stop` and teardown clear the reply level at once.
+- Pause and talk-back hide it at once (no fade).
+- It yields (hides fully, no indicator, state kept; back as it is when the takeover closes) while a
+  hub alert or a voice "show" screen is open (`bdh:alert-show` / `bdh:alert-close`,
+  `BDHDisplay.assistantYield`; a new page load drops the old document's alert), and while a voice
+  "open" screen is up: the hub navigates through `/hub/api/assist/<ticket>/?nav=1`, and a redeemed
+  ticket redirects to the page with a `#bdh-assist` fragment (WebView reports only the redirect
+  target to `onPageStarted`, fragment included). That marker is the only signal: a refused ticket
+  (sent back to the referrer or `/`) and any load that supersedes the request carry none. The
+  kiosk strips the marker after load (`history.replaceState`), and the overlay stays hidden on that
+  page (reloads included) until the page goes elsewhere or the conversation is over
+  (`OverlayYield`). Needs the hub's marker (BlackDiamondHub `hub/views.py` `assist_page`); without
+  it a voice "open" doesn't hide the overlay. Other page loads (a reload, the screensaver going
+  home, a hub self-reload) don't hide it.
+- While it takes the taps it hides the page's own tap prompt (the screensaver's "Tap anywhere"):
+  class `bdh-juniper-on` on the root element plus one injected style rule.
+- Offline and error draw a flat line at once on entry, even when they replace a running frame loop
+  (no ease from the moving wave, no frozen ribbon; `OverlayFrames`), then one timer
+  starts the fade.
+- Palette: day blush/lavender, night (18:00-06:00) dusty rose/soft gold.
+- Reduced motion (animator duration scale 0): fixed shapes, no fade.
+
+Levels: the mic meter runs only in wake and listening, from the same PCM the listen socket sends
+(40 ms windows, 25 Hz; -50..-15 dBFS maps to 0..1). The reply meter reads the bytes `AudioTrack.write`
+accepted in 20 ms blocks and looks up the block at the playback head, so the wave follows what is
+heard, not what is queued. Both smooth with 70 ms attack and 190 ms release, and a level older
+than 200 ms counts as silence. Each clear or (de)activation starts a new meter generation: a
+partial window from the previous turn is dropped and a level computed before a clear is never
+published after it. `speak_stop` is a segment boundary (`PlaybackEngine`): audio already taken
+from the queue is dropped, nothing from the old reply is metered after the clear, and the next
+reply starts with an emptied track, a fresh level history and a re-read playback head. A wire
+`state` is applied against the playback state at that moment, not the last frame's.
+
+Cost: only the wave strip is invalidated, on vsync, while it moves; the loop stops when hidden,
+yielded, still or reduced. Two filled ribbons, one wide low-alpha halo stroke and the centre stroke
+into reused paths: no per-frame allocation, shaders or blur.
+
+`/status` → `listen.assistant.overlay` shows the mode, `yielded`, `reduced_motion` and, per mode,
+frame pacing since the last reset: fps, vsync interval p50/p95/p99/max, janks (> 25 ms), hitches
+(30-70 ms), FrameMetrics total p95/p99, and the overlay's own UI-thread work mean/p95/p99/max.
+
+Test-only injector (token; off unless called; real assistant events are ignored while it runs):
+
+```
+POST /debug/wave?mode=cycle       loop every state with synthetic levels and sample captions
+POST /debug/wave?state=speaking   hold one state (wake|listening|thinking|speaking|end|offline|error)
+POST /debug/wave?mode=off         stop and hide
+POST /debug/wave?stats=reset      clear the frame stats
+POST /debug/wave?replay=barge     replay wake, a reply, barge-in, a second reply, drain and end through the
+                                  real listen paths (messages + reply PCM; speaker muted, meters real)
+POST /debug/wave?replay=listen    the same up to listening with a caption, then hold (alert / talk-back tests)
+POST /debug/wave?palette=night    force the palette from the next show (night|day|auto)
+```
+
+`/status` → `listen.assistant.wave_replay` has the replay's step and a 50 ms trace
+(`ms mode level audible`). Pausing the activity stops the injector and any replay.
 
 ## Crash diagnostics
 
