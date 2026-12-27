@@ -62,9 +62,34 @@ final class DebugLog {
     static void w(String m) { add("W", m); }
     static void e(String m) { add("E", m); }
 
+    // The WebView's log paths (1.24, hub #597). MainActivity calls these and nothing else, so the
+    // JVM test (DebugLogTest) drives the same code a failed speech clip request takes.
+
+    /** WebChromeClient.onConsoleMessage. */
+    static void console(String lvl, String level, String message, String sourceId, int lineNumber) {
+        add(lvl, LogRedact.console(level, message, sourceId, lineNumber));
+    }
+
+    /** WebViewClient.onReceivedHttpError. */
+    static void httpError(int status, String method, String url, boolean mainFrame) {
+        w(LogRedact.httpError(status, method, url, mainFrame));
+    }
+
+    /** WebViewClient.onReceivedError for a sub-resource. */
+    static void netError(int code, CharSequence description, String url) {
+        w(LogRedact.netError(code, description, url));
+    }
+
+    /** Test hook: forget the ring buffer and the repeat state (the file stays as it is). */
+    static synchronized void resetForTest() {
+        buf.clear();
+        lastMsg = null;
+        repeats = 0;
+    }
+
     static synchronized void add(String level, String m) {
         // Every sink (logcat, the ring buffer, the file) gets the redacted line only.
-        m = LogRedact.redact(m);
+        m = LogRedact.line(m);
         String key = level + m;
         if (key.equals(lastMsg)) { repeats++; return; }
         if (repeats > 0) append("I", "(previous message repeated " + repeats + " more times)");

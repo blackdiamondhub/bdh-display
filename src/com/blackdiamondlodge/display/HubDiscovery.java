@@ -93,7 +93,7 @@ final class HubDiscovery {
                     resolving = false;
                     Hub hub = toHub(s);
                     if (hub != null && !stopped) {
-                        DebugLog.i("mdns: found " + hub.label() + " at " + hub.url);
+                        DebugLog.i("mdns: found " + hub.label() + " at " + LogRedact.url(hub.url));
                         hubs.put(hub.service, hub);
                         publish();
                     }

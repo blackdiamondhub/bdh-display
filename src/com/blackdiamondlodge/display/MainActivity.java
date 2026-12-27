@@ -623,9 +623,7 @@ public class MainActivity extends Activity {
             setListenState("no mic permission");
             return;
         }
-        synchronized (talkLock) {
-            if (talk != null) { setListenState("paused (talk)"); return; }
-        }
+        if (talkSlot.busy()) { setListenState("paused (talk)"); return; }
         long now = SystemClock.elapsedRealtime();
         if (now < listenOffUntil) {
             h.postDelayed(listenRetry, listenOffUntil - now);
@@ -1428,7 +1426,7 @@ public class MainActivity extends Activity {
             return;
         }
         mainFrameError = false;
-        log("loading " + hubUrl);
+        log("loading " + LogRedact.url(hubUrl));
         web.loadUrl(hubUrl);
     }
 
@@ -1450,7 +1448,7 @@ public class MainActivity extends Activity {
             // Talk-back belongs to the page that started it (1.24): a new document ends it, so the
             // screen never stays busy for a page that has gone.
             stopTalk("navigation");
-            log("page started " + url);
+            log("page started " + LogRedact.url(url));
             // The old document's alert is gone. Only a redeemed voice "open" yields: the hub's
             // ticket redirect lands on the page with the #bdh-assist marker (OverlayYield).
             if (overlayYield.pageStarted(url, overlayActive())) log("assistant overlay: voice-opened page");
@@ -1459,7 +1457,7 @@ public class MainActivity extends Activity {
 
         @Override
         public void onPageFinished(WebView v, String url) {
-            log("page finished " + url + (mainFrameError ? " (with error)" : ""));
+            log("page finished " + LogRedact.url(url) + (mainFrameError ? " (with error)" : ""));
             if (!mainFrameError) {
                 overlay.setVisibility(View.GONE);
                 retryDelayMs = 5_000;
@@ -1475,14 +1473,14 @@ public class MainActivity extends Activity {
         @Override
         public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
             if (r.isForMainFrame()) mainFrameFailed("error " + e.getErrorCode() + " " + e.getDescription());
-            else DebugLog.w("net error " + e.getErrorCode() + " " + e.getDescription() + " " + LogRedact.url(String.valueOf(r.getUrl())));
+            else DebugLog.netError(e.getErrorCode(), e.getDescription(), String.valueOf(r.getUrl()));
         }
 
         @Override
         public void onReceivedHttpError(WebView v, WebResourceRequest r, WebResourceResponse resp) {
             // Path only: a signed speech clip URL's query never reaches the log (1.24).
-            DebugLog.w("http " + resp.getStatusCode() + " " + r.getMethod() + " " + LogRedact.url(String.valueOf(r.getUrl()))
-                    + (r.isForMainFrame() ? " (main frame)" : ""));
+            DebugLog.httpError(resp.getStatusCode(), r.getMethod(), String.valueOf(r.getUrl()),
+                    r.isForMainFrame());
             if (r.isForMainFrame() && resp.getStatusCode() >= 500) {
                 mainFrameFailed("HTTP " + resp.getStatusCode());
             }
@@ -1579,9 +1577,9 @@ public class MainActivity extends Activity {
                 case WARNING: lvl = "W"; break;
                 default: lvl = "I";
             }
-            String src = m.sourceId() == null ? "" : m.sourceId();
-            DebugLog.add(lvl, "js " + m.messageLevel().name().toLowerCase(Locale.US) + ": " + m.message()
-                    + (src.isEmpty() ? "" : " @" + src + ":" + m.lineNumber()));
+            // The source is a URL (path only); DebugLog cuts any clip URL in the message (1.24).
+            DebugLog.console(lvl, m.messageLevel().name().toLowerCase(Locale.US), m.message(),
+                    m.sourceId(), m.lineNumber());
             return true;
         }
     }
@@ -1649,7 +1647,7 @@ public class MainActivity extends Activity {
 
     private void saveHubUrl(String url) {
         prefs.edit().putString("hub_url", url).apply();
-        log("hub set to " + url);
+        log("hub set to " + LogRedact.url(url));
         recreate("hub changed", 200);
     }
 
@@ -1823,12 +1821,9 @@ public class MainActivity extends Activity {
                 if (p != null) p.release();
                 l.stop();
             }
-            synchronized (talkLock) {
-                old = talk;
-                if (old != null) old.stop();
-                talk = new TalkSession(id, host, stream, port, talkListener);
-                talk.start();
-            }
+            TalkSession next = new TalkSession(id, host, stream, port, talkListener, AndroidMic::open);
+            old = talkSlot.replace(next);
+            next.start();
             h.post(() -> { stopListen("talk"); setListenState("paused (talk)"); });
             if (old != null) {
                 String oldId = old.id;
@@ -1851,9 +1846,7 @@ public class MainActivity extends Activity {
          */
         @JavascriptInterface
         public String audioBusy() {
-            boolean t;
-            synchronized (talkLock) { t = talk != null; }
-            return AudioBusy.json(t, conversation);
+            return AudioBusy.json(talkSlot.busy(), conversation);
         }
 
         /**
@@ -2019,8 +2012,7 @@ public class MainActivity extends Activity {
         }
     };
 
-    private final Object talkLock = new Object();
-    private TalkSession talk;
+    private final TalkSlot talkSlot = new TalkSlot();
     private int talkSeq;
 
     private final TalkSession.Listener talkListener = new TalkSession.Listener() {
@@ -2028,7 +2020,7 @@ public class MainActivity extends Activity {
         public void onState(TalkSession s, String state, String detail) {
             log("talk " + s.id + " " + state + (detail.isEmpty() ? "" : " " + detail));
             if (!"talking".equals(state)) {
-                synchronized (talkLock) { if (talk == s) talk = null; }
+                talkSlot.ended(s);
                 h.postDelayed(MainActivity.this::ensureListen, 500);
                 audioBusyChanged();
             }
@@ -2058,10 +2050,9 @@ public class MainActivity extends Activity {
     }
 
     private void stopTalk(String why) {
-        TalkSession s;
-        synchronized (talkLock) { s = talk; talk = null; }
+        // Never blocks (1.24): the socket closes on the session's own threads, not this one.
+        TalkSession s = talkSlot.stop();
         if (s != null) {
-            s.stop();
             log("talk " + s.id + " stop (" + why + ")");
             if (!"page".equals(why)) talkJs("state", "'stopped','" + why + "','" + s.id + "'");
             h.postDelayed(this::ensureListen, 500);
@@ -2075,9 +2066,7 @@ public class MainActivity extends Activity {
      */
     private void audioBusyChanged() {
         h.post(() -> {
-            boolean t;
-            synchronized (talkLock) { t = talk != null; }
-            String d = audioBusy.set(t, conversation);
+            String d = audioBusy.set(talkSlot.busy(), conversation);
             if (d != null && web != null) web.evaluateJavascript(AudioBusy.eventJs(d), null);
         });
     }
@@ -2100,7 +2089,7 @@ public class MainActivity extends Activity {
             h.postDelayed(this, HEARTBEAT_MS);
             try {
                 JSONObject m = memory();
-                log("heartbeat url=" + currentUrl + " page=" + pageStats + " mem=" + m);
+                log("heartbeat url=" + LogRedact.url(currentUrl) + " page=" + pageStats + " mem=" + m);
             } catch (Exception e) {
                 log("heartbeat failed: " + e);
             }
@@ -2321,7 +2310,7 @@ public class MainActivity extends Activity {
     /** Diag thread only. */
     private void writeMarker(String mem) {
         boolean talking;
-        synchronized (talkLock) { talking = talk != null; }
+        talking = talkSlot.busy();
         Map<String, String> s = new HashMap<>();
         s.put("pid", String.valueOf(android.os.Process.myPid()));
         try {
@@ -2488,7 +2477,7 @@ public class MainActivity extends Activity {
         if ("/navigate".equals(r.path)) {
             final String url = r.q("url", r.body.trim());
             if (url.isEmpty()) return DebugServer.Response.text(400, "url required\n");
-            runOnUiThread(() -> { log("debug API navigate " + url); if (web != null) web.loadUrl(url); });
+            runOnUiThread(() -> { log("debug API navigate " + LogRedact.url(url)); if (web != null) web.loadUrl(url); });
             return DebugServer.Response.json("{\"ok\":true}");
         }
         if ("/hub".equals(r.path)) {

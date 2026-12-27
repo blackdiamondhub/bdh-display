@@ -178,10 +178,15 @@ screen's top-level hub page on its alerts socket; the page plays it. The app's p
 - **`BDHDisplay.audioBusy()`** returns `{"talk":bool,"conversation":bool}`: doorbell or camera
   talk-back, or a voice conversation, is using the speaker. Each change is also dispatched to the
   main frame as a `bdh-audio-busy` event (`detail` = the same object). The page doesn't start an
-  announcement while either is true. Talk-back now also ends when the page navigates.
-- **Logs**: WebView load and HTTP errors for sub-resources log the URL's scheme, host, port and path
-  only (`LogRedact.url`); a speech clip's key is cut to 12 characters and its signed query never
-  appears.
+  announcement while either is true. Talk-back now also ends when the page navigates. Stopping it
+  never blocks the UI thread: the busy flag clears at once, the socket is closed on another thread
+  (that is what frees a mic writer stuck on a stalled go2rtc socket), and the session's own thread
+  releases the mic (`TalkSession`, `TalkSlot`; `TalkSessionTest` stalls a fake go2rtc).
+- **Logs**: every log line (logcat, the ring buffer, the file) goes through `LogRedact.line`: any
+  speech clip path in it is cut to `/speech/clip/<12 chars>...` with its extension, `exp` and `sig`
+  dropped, then the usual secret-name redaction runs. Navigation, mDNS, WebView error and console
+  logs (message and source) also log URLs as scheme, host, port and path only (`LogRedact.url`).
+  `DebugLogTest` checks the text each sink got for a failed clip.
 
 ### Voice assistant conversations (1.13)
 
