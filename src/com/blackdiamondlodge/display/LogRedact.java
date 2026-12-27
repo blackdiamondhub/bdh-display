@@ -181,6 +181,33 @@ final class LogRedact {
         return r.equals(s) ? utf8 : r.getBytes(StandardCharsets.UTF_8);
     }
 
+    private static final String CLIP = "/speech/clip/";
+
+    /**
+     * A request URL for a log line (1.24, hub #597): scheme, host, port and path only, never the
+     * query or fragment, and a hub speech clip's key cut to 12 characters. Used where a
+     * WebView sub-resource URL is logged (load and HTTP errors), so a signed clip URL never
+     * reaches a log even in part. Anything that doesn't parse becomes "(url)".
+     */
+    static String url(String u) {
+        if (u == null) return "(url)";
+        try {
+            java.net.URI x = new java.net.URI(u.trim());
+            String scheme = x.getScheme(), host = x.getHost();
+            if (scheme == null) return "(url)";
+            if (host == null) return scheme.toLowerCase(Locale.ROOT) + ":";
+            String path = x.getRawPath() == null ? "" : x.getRawPath();
+            int c = path.indexOf(CLIP);
+            if (c >= 0) {
+                String key = path.substring(c + CLIP.length());
+                path = path.substring(0, c + CLIP.length()) + (key.length() > 12 ? key.substring(0, 12) + "..." : key);
+            }
+            return scheme.toLowerCase(Locale.ROOT) + "://" + host + (x.getPort() < 0 ? "" : ":" + x.getPort()) + path;
+        } catch (Exception e) {
+            return "(url)";
+        }
+    }
+
     /**
      * A debug-server body as it leaves the display. JSON is redacted per string value (decoded,
      * redacted, re-encoded only if it changed), so escapes such as {@code \"} and {@code \/}

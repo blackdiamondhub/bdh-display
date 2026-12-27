@@ -67,6 +67,17 @@ public class WallBridgeTest {
         eq("reply redeem", WallBridge.reply("redeem", "{\"ok\":true}"), "{\"t\":\"result\",\"r\":{\"ok\":true}}");
         eq("reply enrol", WallBridge.reply("enrol", "{\"ok\":false}"), "{\"t\":\"enrolled\",\"r\":{\"ok\":false}}");
 
+        // 1.24: the speaker ticket goes to the page only if it is ticket-shaped (no escaping needed).
+        String ticket = "eyJkIjoiYWJjIiwicyI6IjEyMyJ9:1vXyZa:AbC_dEf-0123456789abcdefghij";
+        eq("speaker", WallBridge.speaker(ticket), "{\"t\":\"speaker\",\"ticket\":\"" + ticket + "\"}");
+        eq("speaker null", WallBridge.speaker(null), null);
+        eq("speaker quote", WallBridge.speaker(ticket + "\"},{\"t\":\"x"), null);
+        eq("speaker script", WallBridge.speaker("</script><script>alert(1)</script>aaaaaaaa"), null);
+        eq("speaker short", WallBridge.speaker("abc"), null);
+        eq("speaker long", WallBridge.speaker("a".repeat(513)), null);
+        // A page can't send one back: the port only accepts enrol and redeem.
+        eq("speaker not accepted", WallBridge.parse(WallBridge.speaker(ticket)), null);
+
         System.out.println("WallBridgeTest: " + passed + " passed");
     }
 

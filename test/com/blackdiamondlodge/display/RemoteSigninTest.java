@@ -156,12 +156,23 @@ public final class RemoteSigninTest {
         RemoteSignin.CheckIn ci = rs.checkIn(url);
         eq("check-in ok", ci.ok, true);
         eq("cookie changed", ci.cookieChanged, true);
+        eq("no speaker from an older hub", ci.speaker, null);
         eq("check-in auth", seen.get(0).auth, "BDH-Screen scr_ABCDEFGH12:" + secret);
         eq("check-in cookie", seen.get(0).cookie, "sessionid=pre");
         eq("cookie for hub origin only", jar.installed.get(jar.installed.size() - 1)[0], origin + "/");
         eq("flushed", jar.flushes > 0, true);
         replies.put(RemoteSignin.CHECK_IN, new Object[]{200, "{\"ok\":true,\"csrf\":\"" + "k".repeat(64) + "\"}", null});
         eq("cookie unchanged", rs.checkIn(url).cookieChanged, false);
+
+        // 1.24: the hub's speaker ticket is passed on if it is ticket-shaped, else dropped.
+        String ticket = "eyJkIjoiYWJjIiwicyI6IjEyMyJ9:1vXyZa:AbC_dEf-0123456789abcdefghij";
+        replies.put(RemoteSignin.CHECK_IN, new Object[]{200, "{\"ok\":true,\"csrf\":\"" + "k".repeat(64)
+                + "\",\"speaker\":\"" + ticket + "\"}", null});
+        eq("speaker ticket", rs.checkIn(url).speaker, ticket);
+        replies.put(RemoteSignin.CHECK_IN, new Object[]{200, "{\"ok\":true,\"csrf\":\"" + "k".repeat(64)
+                + "\",\"speaker\":\"bad\\\"ticket</script>aaaaaaaaaaaaaaa\"}", null});
+        eq("bad speaker ticket dropped", rs.checkIn(url).speaker, null);
+        replies.put(RemoteSignin.CHECK_IN, new Object[]{200, "{\"ok\":true,\"csrf\":\"" + "k".repeat(64) + "\"}", null});
 
         // Redeem: credential + this WebView's session + CSRF; the rotated cookie is installed.
         seen.clear();

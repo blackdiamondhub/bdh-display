@@ -35,6 +35,8 @@ final class RemoteSignin {
     static final Pattern CSRF = Pattern.compile("[A-Za-z0-9_-]{16,128}");
     static final Pattern ID = Pattern.compile("[A-Za-z0-9_-]{8,64}");
     static final Pattern SECRET = Pattern.compile("[A-Za-z0-9_-]{32,128}");
+    /** A Django signed value (base64url payload, ':' timestamp, ':' signature; '.' = compressed). */
+    static final Pattern SPEAKER = Pattern.compile("[A-Za-z0-9_.:-]{20,512}");
 
     static final String CHECK_IN = "/wall-screens/device/check-in/";
     static final String REDEEM = "/wall-screens/device/redeem/";
@@ -185,6 +187,12 @@ final class RemoteSignin {
         final boolean ok, cookieChanged, forgotten;
         /** The page went first: nothing was installed, kept or forgotten. */
         boolean fenced;
+        /**
+         * The hub's speaker ticket for this session (1.24, hub #597), or null. Opaque: a Django
+         * signed value bound to this screen and the session the check-in just bound. It is handed
+         * to the page only over the main-frame port, and never logged.
+         */
+        String speaker;
 
         CheckIn(boolean ok, boolean cookieChanged, boolean forgotten) {
             this.ok = ok;
@@ -231,7 +239,10 @@ final class RemoteSignin {
         csrf = token;
         csrfOrigin = o;
         String after = cookies.get(o + "/");
-        return new CheckIn(true, before == null ? after != null : !before.equals(after), false);
+        CheckIn c = new CheckIn(true, before == null ? after != null : !before.equals(after), false);
+        String speaker = jsonString(r.body, "speaker");
+        c.speaker = speaker != null && SPEAKER.matcher(speaker).matches() ? speaker : null;
+        return c;
     }
 
     /**

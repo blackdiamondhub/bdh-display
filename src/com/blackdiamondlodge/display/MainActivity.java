@@ -182,6 +182,8 @@ public class MainActivity extends Activity {
     private Handler signinH;
     /** Which document may use the sign-in port (UI thread). */
     private final WallBridge wallBridge = new WallBridge();
+    /** Talk-back or a conversation in progress (1.24): what the page's announcements wait on. */
+    private final AudioBusy audioBusy = new AudioBusy();
     /** This app's end of the current hub page's port, or null. */
     private WebMessagePort wallPort;
     private final java.security.SecureRandom random = new java.security.SecureRandom();
@@ -780,6 +782,7 @@ public class MainActivity extends Activity {
                     conversation = true;
                     conversations++;
                     log("assistant: conversation started");
+                    audioBusyChanged();
                 }
                 assistantState = st;
                 if (!waveSynthetic) juniper().wire(st);
@@ -802,6 +805,7 @@ public class MainActivity extends Activity {
                 log("assistant: conversation end " + lastEnd);
                 conversation = false;
                 assistantState = "idle";
+                audioBusyChanged();
                 if (!waveSynthetic) juniper().conversationEnd(reason, msg);
                 break;
             }
@@ -828,6 +832,7 @@ public class MainActivity extends Activity {
         }
         if (!conversation) return;
         conversation = false;
+        audioBusyChanged();
         lastEnd = isoNow() + " " + why + " (kiosk)";
         log("assistant: conversation end " + lastEnd);
         h.post(() -> {
@@ -1442,6 +1447,9 @@ public class MainActivity extends Activity {
             // A new document: the old one's sign-in port is dead.
             wallBridge.pageStarted();
             closeWallPort();
+            // Talk-back belongs to the page that started it (1.24): a new document ends it, so the
+            // screen never stays busy for a page that has gone.
+            stopTalk("navigation");
             log("page started " + url);
             // The old document's alert is gone. Only a redeemed voice "open" yields: the hub's
             // ticket redirect lands on the page with the #bdh-assist marker (OverlayYield).
@@ -1467,12 +1475,13 @@ public class MainActivity extends Activity {
         @Override
         public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
             if (r.isForMainFrame()) mainFrameFailed("error " + e.getErrorCode() + " " + e.getDescription());
-            else DebugLog.w("net error " + e.getErrorCode() + " " + e.getDescription() + " " + r.getUrl());
+            else DebugLog.w("net error " + e.getErrorCode() + " " + e.getDescription() + " " + LogRedact.url(String.valueOf(r.getUrl())));
         }
 
         @Override
         public void onReceivedHttpError(WebView v, WebResourceRequest r, WebResourceResponse resp) {
-            DebugLog.w("http " + resp.getStatusCode() + " " + r.getMethod() + " " + r.getUrl()
+            // Path only: a signed speech clip URL's query never reaches the log (1.24).
+            DebugLog.w("http " + resp.getStatusCode() + " " + r.getMethod() + " " + LogRedact.url(String.valueOf(r.getUrl()))
                     + (r.isForMainFrame() ? " (main frame)" : ""));
             if (r.isForMainFrame() && resp.getStatusCode() >= 500) {
                 mainFrameFailed("HTTP " + resp.getStatusCode());
@@ -1826,12 +1835,25 @@ public class MainActivity extends Activity {
                 h.post(() -> talkJs("state", "'stopped','replaced','" + oldId + "'"));
             }
             log("talk " + id + " start " + stream + " @" + host + ":" + port);
+            audioBusyChanged();
             return id;
         }
 
         @JavascriptInterface
         public void talkStop() {
             stopTalk("page");
+        }
+
+        /**
+         * 1.24 (hub #597): {"talk": bool, "conversation": bool}. Talk-back (doorbell or camera) or
+         * a voice conversation in progress; an announcement doesn't start over either. Read-only.
+         * Changes also come as a {@code bdh-audio-busy} event on the main frame.
+         */
+        @JavascriptInterface
+        public String audioBusy() {
+            boolean t;
+            synchronized (talkLock) { t = talk != null; }
+            return AudioBusy.json(t, conversation);
         }
 
         /**
@@ -1918,12 +1940,23 @@ public class MainActivity extends Activity {
         boolean enrolled = signin.enrolledFor(hub);
         toPage(gen, mine, WallBridge.hello(enrolled));
         if (!enrolled) return;
+        checkInForPage(gen, mine, hub);
+    }
+
+    /**
+     * Worker: checks in for the page handed out under {@code gen} and gives it the hub's speaker
+     * ticket (1.24). Run after the page loads and after a set-up or sign-in, because the ticket is
+     * bound to the session the check-in leaves this WebView with. Never logs the ticket.
+     */
+    private void checkInForPage(int gen, WebMessagePort mine, String hub) {
         signinH.post(() -> {
             RemoteSignin.CheckIn c = signin.checkIn(hub, () -> wallBridge.alive(gen));
             if (c == null || c.fenced) return;
             if (c.forgotten) log("signin: removed at the hub, credential forgotten");
             else if (!c.ok) DebugLog.w("signin: check-in failed");
             if (c.ok && c.cookieChanged) h.post(() -> toPage(gen, mine, WallBridge.CHECKED_IN));
+            String speaker = c.ok ? WallBridge.speaker(c.speaker) : null;
+            if (speaker != null) h.post(() -> toPage(gen, mine, speaker));
         });
     }
 
@@ -1949,6 +1982,10 @@ public class MainActivity extends Activity {
             log("signin: " + (WallBridge.ENROL.equals(m.type) ? (ok ? "set up" : "set-up failed " + result)
                     : (ok ? "signed in" : "not signed in " + result)));
             h.post(() -> toPage(gen, port, WallBridge.reply(m.type, result)));
+            // Set up or signed in: the session changed, so the page needs a ticket for the new one.
+            if (ok) h.post(() -> {
+                if (port == wallPort && wallBridge.alive(gen)) checkInForPage(gen, port, hub);
+            });
         });
     }
 
@@ -1993,6 +2030,7 @@ public class MainActivity extends Activity {
             if (!"talking".equals(state)) {
                 synchronized (talkLock) { if (talk == s) talk = null; }
                 h.postDelayed(MainActivity.this::ensureListen, 500);
+                audioBusyChanged();
             }
             String d = JSONObject.quote(detail);
             h.post(() -> talkJs("state", "'" + state + "'," + d + ",'" + s.id + "'"));
@@ -2027,7 +2065,21 @@ public class MainActivity extends Activity {
             log("talk " + s.id + " stop (" + why + ")");
             if (!"page".equals(why)) talkJs("state", "'stopped','" + why + "','" + s.id + "'");
             h.postDelayed(this::ensureListen, 500);
+            audioBusyChanged();
         }
+    }
+
+    /**
+     * Any thread (1.24): re-reads talk-back and the conversation and, if that changed what the
+     * page was last told, sends {@code bdh-audio-busy} to the main frame.
+     */
+    private void audioBusyChanged() {
+        h.post(() -> {
+            boolean t;
+            synchronized (talkLock) { t = talk != null; }
+            String d = audioBusy.set(t, conversation);
+            if (d != null && web != null) web.evaluateJavascript(AudioBusy.eventJs(d), null);
+        });
     }
 
     private void showOverlay(String msg) {
