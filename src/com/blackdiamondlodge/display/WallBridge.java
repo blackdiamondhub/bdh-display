@@ -106,4 +106,15 @@ final class WallBridge {
     }
 
     static final String CHECKED_IN = "{\"t\":\"checkedIn\"}";
+
+    /**
+     * The hub's speaker ticket for the page (1.24, hub #597), or null if it isn't one. The page
+     * sends it on its own alerts socket so the hub knows that socket belongs to this enrolled
+     * screen's top-level page. The ticket is a {@link RemoteSignin#SPEAKER} token, so it needs no
+     * escaping.
+     */
+    static String speaker(String ticket) {
+        if (ticket == null || !RemoteSignin.SPEAKER.matcher(ticket).matches()) return null;
+        return "{\"t\":\"speaker\",\"ticket\":\"" + ticket + "\"}";
+    }
 }

@@ -164,6 +164,30 @@ sign every set-up screen in for an admin stay (`RemoteSignin`).
   the configured hub's origin, and the credential only to the origin it was made for.
 - Nothing logs grants, codes, secrets or cookies.
 
+### Wall screen as a speaker (1.24)
+
+Apps can pick a wall screen as an announcement speaker (hub #597). The hub sends the clip to the
+screen's top-level hub page on its alerts socket; the page plays it. The app's part:
+
+- **Speaker ticket**: a 1.24 hub adds `speaker` to the check-in reply, a signed value bound to this
+  screen and the session the check-in left the WebView with. The app passes it to the page on the
+  sign-in port as `{t:"speaker", ticket}` after every check-in, and again after a set-up or sign-in
+  (the session changed). The page sends it on its own alerts socket; the hub then knows that socket
+  is this screen's main frame. An app's iframe never gets the port, so it never gets a ticket. The
+  ticket is checked for shape and never logged. An older hub sends none and nothing changes.
+- **`BDHDisplay.audioBusy()`** returns `{"talk":bool,"conversation":bool}`: doorbell or camera
+  talk-back, or a voice conversation, is using the speaker. Each change is also dispatched to the
+  main frame as a `bdh-audio-busy` event (`detail` = the same object). The page doesn't start an
+  announcement while either is true. Talk-back now also ends when the page navigates. Stopping it
+  never blocks the UI thread: the busy flag clears at once, the socket is closed on another thread
+  (that is what frees a mic writer stuck on a stalled go2rtc socket), and the session's own thread
+  releases the mic (`TalkSession`, `TalkSlot`; `TalkSessionTest` stalls a fake go2rtc).
+- **Logs**: every log line (logcat, the ring buffer, the file) goes through `LogRedact.line`: any
+  speech clip path in it is cut to `/speech/clip/<12 chars>...` with its extension, `exp` and `sig`
+  dropped, then the usual secret-name redaction runs. Navigation, mDNS, WebView error and console
+  logs (message and source) also log URLs as scheme, host, port and path only (`LogRedact.url`).
+  `DebugLogTest` checks the text each sink got for a failed clip.
+
 ### Voice assistant conversations (1.13)
 
 The voice app (0.2+) holds a spoken conversation with the assistant after a wake on the same

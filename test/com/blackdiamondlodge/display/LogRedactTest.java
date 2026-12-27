@@ -119,7 +119,29 @@ public final class LogRedactTest {
         eq("no current", new String(LogRedact.tail(100, older, new File(dir, "none")), StandardCharsets.UTF_8),
                 "o1\no2 /x?token=" + M + "\n");
         egressTests();
+        urlTests();
         System.out.println("LogRedactTest: " + passed + " passed");
+    }
+
+    /** 1.24: WebView error lines log scheme, host, port and path only. */
+    static void urlTests() {
+        String key = "0123456789abcdef".repeat(4);
+        String clip = "http://192.168.1.179:8000/speech/clip/" + key + ".mp3?exp=1767225600&sig=AbCdEf0123456789xyz";
+        String got = LogRedact.url(clip);
+        eq("clip url", got, "http://192.168.1.179:8000/speech/clip/0123456789ab...");
+        eq("clip no sig", got.contains("sig") || got.contains("exp") || got.contains("xyz"), false);
+        eq("clip no full key", got.contains(key), false);
+        eq("query dropped", LogRedact.url("https://Hub.Local/x/y?token=abc#frag"), "https://Hub.Local/x/y");
+        eq("port kept", LogRedact.url("http://h:9100/cameras/live/?k=1"), "http://h:9100/cameras/live/");
+        eq("short clip key", LogRedact.url("http://h/speech/clip/abc.mp3?sig=1"), "http://h/speech/clip/abc.mp3");
+        eq("userinfo dropped", LogRedact.url("http://u:pw@h/p?q"), "http://h/p");
+        eq("data url", LogRedact.url("data:text/html,secret"), "data:");
+        eq("null", LogRedact.url(null), "(url)");
+        eq("garbage", LogRedact.url("http://h/ bad path?sig=x"), "(url)");
+        // Whatever the input, no query survives.
+        for (String u : new String[]{clip, "http://h/?sig=s", "http://h/a?b=c&sig=d", "x?sig=1"}) {
+            eq("no query " + u, LogRedact.url(u).contains("?"), false);
+        }
     }
 
     /** As Android's org.json writes a string literal: \ " and / escaped. Independent of LogRedact.quote. */

@@ -181,6 +181,102 @@ final class LogRedact {
         return r.equals(s) ? utf8 : r.getBytes(StandardCharsets.UTF_8);
     }
 
+    private static final String CLIP = "/speech/clip/";
+    private static final int CLIP_KEY_SHOWN = 12;
+
+    /**
+     * What every log sink gets for a line (1.24): {@link #clipPaths}, then {@link #redact} (the
+     * SDK's rule, unchanged). DebugLog applies it, so a clip URL in any message (a console error, an
+     * exception text) loses its key, {@code exp} and {@code sig}, whoever logged it.
+     */
+    static String line(String m) {
+        // Clip paths first: their whole query goes, so redact()'s marker never splits one.
+        return redact(clipPaths(m));
+    }
+
+    /**
+     * Every hub speech clip path in {@code text} cut to {@code /speech/clip/<12 chars>...}: the rest
+     * of the key, the extension and any query or fragment (its {@code exp} and {@code sig}) are
+     * dropped. A clip key is a content hash, and with the signature it is a URL anyone on the LAN
+     * could fetch for its TTL.
+     */
+    static String clipPaths(String text) {
+        if (text == null) return null;
+        int c = text.indexOf(CLIP);
+        if (c < 0) return text;
+        StringBuilder out = new StringBuilder(text.length());
+        int last = 0, n = text.length();
+        while (c >= 0) {
+            int k = c + CLIP.length(), e = k;
+            while (e < n && Character.isLetterOrDigit(text.charAt(e)) && text.charAt(e) < 128) e++;
+            int keyEnd = e;
+            if (text.startsWith("...", keyEnd)) {  // already cut (LogRedact.url, an earlier pass)
+                out.append(text, last, keyEnd + 3);
+                last = keyEnd + 3;
+                c = text.indexOf(CLIP, last);
+                continue;
+            }
+            // The extension, then a query or fragment up to the end of the URL.
+            if (e < n && text.charAt(e) == '.') {
+                e++;
+                while (e < n && Character.isLetterOrDigit(text.charAt(e)) && text.charAt(e) < 128) e++;
+            }
+            if (e < n && (text.charAt(e) == '?' || text.charAt(e) == '#')) {
+                while (e < n && !urlEnd(text.charAt(e))) e++;
+            }
+            out.append(text, last, k).append(text, k, Math.min(keyEnd, k + CLIP_KEY_SHOWN));
+            if (e > k + CLIP_KEY_SHOWN || e > keyEnd) out.append("...");
+            last = e;
+            c = text.indexOf(CLIP, e);
+        }
+        return out.append(text, last, n).toString();
+    }
+
+    private static boolean urlEnd(char ch) {
+        return space(ch) || "\"'<>`)]}|\\".indexOf(ch) >= 0;
+    }
+
+    /** The log line for a WebView console message (before {@link #line}): the source is a URL. */
+    static String console(String level, String message, String sourceId, int lineNumber) {
+        String src = sourceId == null || sourceId.isEmpty() ? "" : " @" + url(sourceId) + ":" + lineNumber;
+        return "js " + level + ": " + message + src;
+    }
+
+    /** The log line for a sub-resource HTTP error (before {@link #line}). */
+    static String httpError(int status, String method, String u, boolean mainFrame) {
+        return "http " + status + " " + method + " " + url(u) + (mainFrame ? " (main frame)" : "");
+    }
+
+    /** The log line for a sub-resource load error (before {@link #line}). */
+    static String netError(int code, CharSequence description, String u) {
+        return "net error " + code + " " + description + " " + url(u);
+    }
+
+    /**
+     * A request URL for a log line (1.24, hub #597): scheme, host, port and path only, never the
+     * query or fragment, and a hub speech clip's key cut to 12 characters. Used where a
+     * WebView sub-resource URL is logged (load and HTTP errors), so a signed clip URL never
+     * reaches a log even in part. Anything that doesn't parse becomes "(url)".
+     */
+    static String url(String u) {
+        if (u == null) return "(url)";
+        try {
+            java.net.URI x = new java.net.URI(u.trim());
+            String scheme = x.getScheme(), host = x.getHost();
+            if (scheme == null) return "(url)";
+            if (host == null) return scheme.toLowerCase(Locale.ROOT) + ":";
+            String path = x.getRawPath() == null ? "" : x.getRawPath();
+            int c = path.indexOf(CLIP);
+            if (c >= 0) {
+                String key = path.substring(c + CLIP.length());
+                path = path.substring(0, c + CLIP.length()) + (key.length() > 12 ? key.substring(0, 12) + "..." : key);
+            }
+            return scheme.toLowerCase(Locale.ROOT) + "://" + host + (x.getPort() < 0 ? "" : ":" + x.getPort()) + path;
+        } catch (Exception e) {
+            return "(url)";
+        }
+    }
+
     /**
      * A debug-server body as it leaves the display. JSON is redacted per string value (decoded,
      * redacted, re-encoded only if it changed), so escapes such as {@code \"} and {@code \/}
