@@ -9,6 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Base64;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -62,6 +63,12 @@ final class TalkSession {
     private volatile Socket sock;
     private final ReentrantLock sendLock = new ReentrantLock();
     private volatile Thread thread;
+    /** The session this one replaced: its mic must be released before this one opens its own. */
+    private volatile TalkSession previous;
+    /** Counted down once this session's thread has released its mic (or ends without one). */
+    private final CountDownLatch micFree = new CountDownLatch(1);
+    /** How long a replacement waits for the replaced session's mic (Android 9: one AudioRecord). */
+    static volatile long micWaitMs = 2000;
 
     TalkSession(String id, String host, String stream, int port, Listener listener, MicOpener micOpener) {
         this.id = id;
@@ -70,6 +77,11 @@ final class TalkSession {
         this.port = port;
         this.listener = listener;
         this.micOpener = micOpener;
+    }
+
+    /** Before {@link #start}: wait for {@code prev}'s mic to be released before opening this one's. */
+    void after(TalkSession prev) {
+        previous = prev;
     }
 
     void start() {
@@ -105,6 +117,8 @@ final class TalkSession {
         Mic mic = null;
         try {
             connect();
+            awaitPreviousMic();
+            if (stopped) return;
             mic = micOpener.open();
             if (stopped) return;
             listener.onState(this, "talking", "");
@@ -116,7 +130,8 @@ final class TalkSession {
         } finally {
             boolean wasStopped = stopped;
             stopped = true;
-            if (mic != null) mic.close();  // first: the listen mic wants it back
+            if (mic != null) mic.close();  // first: the listen mic or a replacement wants it back
+            micFree.countDown();
             if (wasStopped) closeSocket();
             else closeFrameThenClose();
             if (!wasStopped) listener.onState(this, end, detail);
@@ -137,6 +152,26 @@ final class TalkSession {
             Thread.currentThread().interrupt();
         }
         closeSocket();
+    }
+
+    /**
+     * The replaced session closes its mic on its own thread, after its socket write fails; open
+     * ours only once it has (bounded), so a quick restart or camera switch never meets "mic busy".
+     */
+    private void awaitPreviousMic() throws IOException {
+        TalkSession prev = previous;
+        if (prev == null) return;
+        long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(micWaitMs);
+        try {
+            while (!prev.micFree.await(50, TimeUnit.MILLISECONDS)) {
+                if (stopped) return;
+                if (System.nanoTime() - end >= 0) throw new IOException("mic still in use by the previous talk-back");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("interrupted waiting for the mic");
+        }
+        previous = null;  // don't keep the old session reachable
     }
 
     private void connect() throws IOException {

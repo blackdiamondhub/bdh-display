@@ -10,14 +10,21 @@ final class TalkSlot {
     private final Object lock = new Object();
     private TalkSession cur;
 
-    /** Makes {@code s} current and stops the one it replaces (returned, or null). Start {@code s} after. */
+    /**
+     * Makes {@code s} current and stops the one it replaces (returned, or null). Start {@code s} after:
+     * it opens its mic only once the old session has released its own ({@link TalkSession#after}),
+     * waiting on its own thread, never this one.
+     */
     TalkSession replace(TalkSession s) {
         TalkSession old;
         synchronized (lock) {
             old = cur;
             cur = s;
         }
-        if (old != null) old.stop();
+        if (old != null) {
+            s.after(old);
+            old.stop();
+        }
         return old;
     }
 

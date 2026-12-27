@@ -35,6 +35,8 @@ public final class TalkSessionTest {
         stalledSocketNavigateAway();
         stopBeforeConnect();
         serverClosesSelfEnds();
+        replaceWaitsForTheMic();
+        replaceGivesUpCleanly();
         System.out.println("TalkSessionTest: " + passed + " passed");
         System.exit(0);  // fake servers' threads are daemons, but don't wait on held sockets
     }
@@ -122,6 +124,108 @@ public final class TalkSessionTest {
         eq("listener clears the slot", slot.ended(s), true);
         eq("not busy", slot.busy(), false);
         srv.close();
+    }
+
+    /**
+     * A quick restart or camera switch: the new session must not open the mic while the old one
+     * still holds it (Android 9 allows one AudioRecord), and the UI thread must not wait for it.
+     * The old session's writer is stuck on a stalled socket and its mic takes 400 ms to release.
+     */
+    private static void replaceWaitsForTheMic() throws Exception {
+        FakeGo2rtc srv1 = new FakeGo2rtc(false), srv2 = new FakeGo2rtc(false);
+        ExclusiveMic hw = new ExclusiveMic(400);
+        Events ev1 = new Events(), ev2 = new Events();
+        TalkSlot slot = new TalkSlot();
+        TalkSession a = new TalkSession("4", "127.0.0.1", "doorbell", srv1.port(), ev1, hw::open);
+        slot.replace(a);
+        a.start();
+        eq("first talking", ev1.awaitState("talking", 5000), true);
+        eq("first writer blocked", hw.mic.awaitStall(500, 15000), true);
+
+        TalkSession b = new TalkSession("5", "127.0.0.1", "front", srv2.port(), ev2, hw::open);
+        long t0 = System.nanoTime();
+        TalkSession old = slot.replace(b);  // the UI/JS-bridge thread's part
+        b.start();
+        long ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+        if (ms > UI_BUDGET_MS) throw new AssertionError("replace took " + ms + " ms");
+        passed++;
+        eq("replace returns the old one", old, a);
+        eq("replacement talking", ev2.awaitState("talking", 5000), true);
+        eq("never opened while held", hw.busyRefusals.get(), 0);
+        eq("opened twice in all", hw.opens.get(), 2);
+        eq("replacement no error", ev2.states().contains("error"), false);
+        eq("old session ended", a.awaitEnd(3000), true);
+        eq("still busy (the new one)", slot.busy(), true);
+        slot.stop();
+        eq("replacement ends", b.awaitEnd(3000), true);
+        eq("mic free at the end", hw.held.get(), false);
+        srv1.close();
+        srv2.close();
+    }
+
+    /** The old mic never comes back within the bound: the replacement fails cleanly, opens nothing. */
+    private static void replaceGivesUpCleanly() throws Exception {
+        long saved = TalkSession.micWaitMs;
+        TalkSession.micWaitMs = 300;
+        try {
+            FakeGo2rtc srv1 = new FakeGo2rtc(false), srv2 = new FakeGo2rtc(false);
+            ExclusiveMic hw = new ExclusiveMic(1500);  // slower than the bound
+            Events ev1 = new Events(), ev2 = new Events();
+            TalkSlot slot = new TalkSlot();
+            TalkSession a = new TalkSession("6", "127.0.0.1", "doorbell", srv1.port(), ev1, hw::open);
+            slot.replace(a);
+            a.start();
+            eq("first talking (6)", ev1.awaitState("talking", 5000), true);
+            TalkSession b = new TalkSession("7", "127.0.0.1", "front", srv2.port(), ev2, hw::open);
+            long t0 = System.nanoTime();
+            slot.replace(b);
+            b.start();
+            long ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+            if (ms > UI_BUDGET_MS) throw new AssertionError("replace took " + ms + " ms");
+            passed++;
+            eq("replacement reports an error", ev2.awaitState("error", 5000), true);
+            eq("its detail says why", ev2.lastDetail.contains("mic still in use"), true);
+            eq("replacement opened nothing", hw.opens.get(), 1);
+            eq("never opened while held (7)", hw.busyRefusals.get(), 0);
+            eq("replacement ended", b.awaitEnd(3000), true);
+            eq("listener clears the slot (7)", slot.ended(b), true);
+            eq("old one still releases", a.awaitEnd(5000), true);
+            eq("mic free at the end (7)", hw.held.get(), false);
+            srv1.close();
+            srv2.close();
+        } finally {
+            TalkSession.micWaitMs = saved;
+        }
+    }
+
+    /** One hardware mic: a second open while it is held fails with "mic busy", like Android 9's AudioRecord. */
+    static final class ExclusiveMic {
+        final java.util.concurrent.atomic.AtomicBoolean held = new java.util.concurrent.atomic.AtomicBoolean();
+        final AtomicInteger opens = new AtomicInteger(), busyRefusals = new AtomicInteger();
+        final long releaseMs;
+        volatile FakeMic mic = new FakeMic();
+
+        ExclusiveMic(long releaseMs) { this.releaseMs = releaseMs; }
+
+        TalkSession.Mic open() throws IOException {
+            if (!held.compareAndSet(false, true)) {
+                busyRefusals.incrementAndGet();
+                throw new IOException("mic busy");
+            }
+            opens.incrementAndGet();
+            FakeMic m = opens.get() == 1 ? mic : new FakeMic();
+            return new TalkSession.Mic() {
+                @Override
+                public int read(byte[] b, int off, int len) { return m.read(b, off, len); }
+
+                @Override
+                public void close() {
+                    sleep(releaseMs);  // a slow AudioRecord.stop()/release()
+                    m.close();
+                    held.set(false);
+                }
+            };
+        }
     }
 
     private static boolean stackHas(String threadName, String frag) {
@@ -232,10 +336,12 @@ public final class TalkSessionTest {
 
     static final class Events implements TalkSession.Listener {
         private final List<String> states = new ArrayList<>();
+        volatile String lastDetail = "";
 
         @Override
         public synchronized void onState(TalkSession s, String state, String detail) {
             states.add(state);
+            lastDetail = detail;
             notifyAll();
         }
 
